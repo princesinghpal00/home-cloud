@@ -17,6 +17,26 @@ apps. Output is plain text. Exit code 0 = done, 1 = failed / not allowed.
   python hubtool.py say "<text>" [--kind info|error|working]
   python hubtool.py ask "<question>" --choice A --choice B
   python hubtool.py resolve "<what fixed it>"
+  python hubtool.py cloud list files|apps ["<path>"] [--pc <computer>]
+  python hubtool.py cloud pcs [<computer>]
+  python hubtool.py cloud vaults
+  python hubtool.py cloud deleted files|apps ["<path prefix>"]
+  python hubtool.py cloud keep <computer> files|apps "<top-level name>"
+  python hubtool.py cloud free <computer> files|apps "<top-level name>"
+  python hubtool.py cloud restore files|apps <id> [<id> ...]
+  python hubtool.py pc <computer> pause|resume
+  python hubtool.py upgrades
+  python hubtool.py upgrades report [YYYY-MM-DD]
+  python hubtool.py upgrades do|no ready|<idea id>
+
+v2 (integration 2026-12-10): the cloud drive commands (hub\\clouddrive.py routes /api/cloud/...) and pausing a PC's
+uploads (/api/simple/pause, the same as the Pause button in the app). The commands that change something on a PC or
+in the cloud (cloud keep, cloud free, cloud restore, pc pause/resume) are for the owner's own Claude in the Home Cloud
+app only (HOMECLOUD_ASSISTANT_SESSION set by hub\\assistant.py); the automatic doctor (HOMECLOUD_RUN_ID) may only
+look (cloud list, pcs, vaults, deleted).
+Review 2026-12-10: the nightly upgrade check asks no chat questions any more. `upgrades` shows the last check, a tested
+update that waits for the owner's OK and the open ideas from other projects; `upgrades do|no` (owner's Claude in the
+app only) answers them through /api/upgrades/answer.
 """
 from __future__ import annotations
 
@@ -30,8 +50,13 @@ import time
 import urllib.parse
 
 DEFAULT_PORT = 8790
-# the live hub, or a hub test instance (spec 2.2 test ranges); never a trading app or the gateway
-ALLOWED_PORTS = frozenset([DEFAULT_PORT]) | frozenset(range(18800, 19000))
+# the live hub, or a hub test instance (spec 2.2 test ranges, v2 H20 test ranges 19300-19499); never a trading app or
+# the gateway
+ALLOWED_PORTS = frozenset([DEFAULT_PORT]) | frozenset(range(18800, 19000)) | frozenset(range(19300, 19500))
+CLOUD_FOLDERS = ("files", "apps")
+CLOUD_LABELS = {"files": "Files", "apps": "Apps"}
+DELETED_ID_MAX = 1000
+LIST_MAX = 300
 RUN_ID_RE = re.compile(r"^r-[0-9]{8}-[0-9]{6}-[0-9a-f]{4,8}$")
 APP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 FOLDER_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -594,8 +619,306 @@ def cmd_resolve(args):
     return "marked as fixed in the Home Cloud chat"
 
 
+# ---- v2: the cloud drive and pausing a PC (integration 2026-12-10) ---------------------------------------------------
+
+def owner_assistant_only(what: str) -> None:
+    """Changes on a PC or in the cloud happen only when the owner asked Claude in the Home Cloud app (hub\\assistant.py
+    sets HOMECLOUD_ASSISTANT_SESSION for its turns); never from the automatic doctor (HOMECLOUD_RUN_ID)."""
+    if os.environ.get("HOMECLOUD_RUN_ID", "").strip():
+        raise ToolError(f"{what}: not allowed for the automatic doctor (the owner asks for this in the Home Cloud app)")
+    if not os.environ.get("HOMECLOUD_ASSISTANT_SESSION", "").strip():
+        raise ToolError(f"{what}: only Claude in the Home Cloud app may do this (the owner asks for it there)")
+
+
+def _folder_arg(v: str) -> str:
+    f = str(v or "").strip().lower()
+    if f not in CLOUD_FOLDERS:
+        raise ToolError("the cloud folder must be files or apps")
+    return f
+
+
+def _cloud_path(v: str) -> str:
+    p = str(v or "").strip().replace("\\", "/").strip("/")
+    if len(p) > 1000 or any(ch in p for ch in '<>"|?*:') or any(ord(ch) < 32 for ch in p) \
+            or any(seg in ("..", ".") for seg in p.split("/") if seg):
+        raise ToolError("bad cloud path")
+    return p
+
+
+def _computer(v: str) -> str:
+    v = str(v or "").strip()
+    if not DEVICE_RE.match(v):
+        raise ToolError("bad computer name")
+    return v
+
+
+def _top_name(v: str) -> str:
+    n = str(v or "").strip()
+    if not n or "/" in n or "\\" in n or n in (".", "..") or len(n) > 255 or any(ch in n for ch in '<>"|?*:') \
+            or any(ord(ch) < 32 for ch in n):
+        raise ToolError("give ONE top-level name of the folder (a folder or file directly in Files or Apps)")
+    return n
+
+
+def _when(ts) -> str:
+    try:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(float(ts)))
+    except (TypeError, ValueError, OSError, OverflowError):
+        return "?"
+
+
+def cloud_list(pos: list, pc) -> str:
+    if not 1 <= len(pos) <= 2:
+        raise ToolError('usage: cloud list files|apps ["<path>"] [--pc <computer>]')
+    folder = _folder_arg(pos[0])
+    path = _cloud_path(pos[1]) if len(pos) == 2 else ""
+    q = {"folder": folder, "path": path}
+    if pc:
+        q["device"] = _computer(pc)
+    st, res = call("GET", "/api/cloud/list?" + urllib.parse.urlencode(q), timeout=60)
+    res = need_ok(st, res, "cloud list")
+    entries = res.get("entries") or []
+    where = f"{CLOUD_LABELS[folder]}/{path}" if path else CLOUD_LABELS[folder]
+    out = [f"--- {where}: {len(entries)} entr{'y' if len(entries) == 1 else 'ies'}"
+           f"{' (cut)' if res.get('truncated') else ''} ---"]
+    for e in entries[:LIST_MAX]:
+        kind = "folder" if e.get("type") == "dir" else human_bytes(e.get("size") or 0)
+        bits = [kind]
+        if e.get("obsidian_vault"):
+            bits.append("Obsidian vault")
+        if e.get("kept_on"):
+            bits.append("kept on " + ", ".join(str(x) for x in e["kept_on"]))
+        else:
+            bits.append("in the cloud only")
+        if pc and "kept_here" in e:
+            bits.append(("on " if e.get("kept_here") else "NOT on ") + pc)
+        if e.get("origin"):
+            bits.append(f"last changed on {e['origin']}")
+        out.append(f"{e.get('name')}  ({'; '.join(bits)})")
+    if len(entries) > LIST_MAX:
+        out.append(f"... and {len(entries) - LIST_MAX} more")
+    return "\n".join(out)
+
+
+def cloud_pcs(pos: list) -> str:
+    if len(pos) > 1:
+        raise ToolError("usage: cloud pcs [<computer>]")
+    q = "?" + urllib.parse.urlencode({"device": _computer(pos[0])}) if pos else ""
+    st, res = call("GET", "/api/cloud/keep" + q, timeout=30)
+    res = need_ok(st, res, "cloud pcs")
+    devs = res.get("devices") or []
+    if not devs:
+        return "No computers have joined Home Cloud yet."
+    out = []
+    for d in devs:
+        out.append(f"{d.get('name')} ({str(d.get('device') or '')[:7]})")
+        for f, info in sorted((d.get("folders") or {}).items()):
+            if info.get("mode") == "all":
+                out.append(f"  {CLOUD_LABELS.get(f, f)}: keeps everything (older helper on that PC)")
+            else:
+                names = info.get("names") or []
+                out.append(f"  {CLOUD_LABELS.get(f, f)}: keeps {len(names)}: " + (", ".join(names[:40]) or "-")
+                           + (" ..." if len(names) > 40 else ""))
+        for r in (d.get("requests") or [])[-8:]:
+            verb = "keep" if r.get("keep") else "free up"
+            out.append(f"  request {r.get('id')}: {verb} {r.get('folder')}/{r.get('name')} -> {r.get('state')}"
+                       + (f" ({str(r.get('output'))[:200]})" if r.get("output") else ""))
+    return "\n".join(out)
+
+
+def cloud_vaults(pos: list) -> str:
+    if pos:
+        raise ToolError("usage: cloud vaults")
+    st, res = call("GET", "/api/cloud/vaults", timeout=30)
+    res = need_ok(st, res, "cloud vaults")
+    vs = res.get("vaults") or []
+    if not vs:
+        return "No Obsidian vaults in the cloud yet."
+    return "\n".join(f"{v.get('name')}: {CLOUD_LABELS.get(v.get('folder'), v.get('folder'))}/{v.get('path')} "
+                     f"(on asus: {v.get('server_path')})" for v in vs)
+
+
+def cloud_deleted(pos: list) -> str:
+    if not 1 <= len(pos) <= 2:
+        raise ToolError('usage: cloud deleted files|apps ["<path prefix>"]')
+    folder = _folder_arg(pos[0])
+    q = {"folder": folder}
+    if len(pos) == 2:
+        q["path"] = _cloud_path(pos[1])
+    st, res = call("GET", "/api/cloud/deleted?" + urllib.parse.urlencode(q), timeout=60)
+    res = need_ok(st, res, "cloud deleted")
+    items = res.get("items") or []
+    if not items:
+        return f"Nothing was deleted or replaced in {CLOUD_LABELS[folder]} in the last {res.get('days') or 30} days."
+    out = [f"--- recently deleted in {CLOUD_LABELS[folder]}: {res.get('count', len(items))} "
+           f"(kept {res.get('days') or 30} days; newest first) ---"]
+    for it in items[:LIST_MAX]:
+        what = "replaced by a newer version" if it.get("kind") == "replaced" else "deleted"
+        out.append(f"{it.get('path')}  ({human_bytes(it.get('size') or 0)}, {what} {_when(it.get('deleted_at'))}, "
+                   f"{it.get('days_left')} days left)  id: {it.get('id')}")
+    if len(items) > LIST_MAX or res.get("truncated"):
+        out.append("... more; give a path prefix to narrow it down")
+    return "\n".join(out)
+
+
+def cloud_keep(pos: list, keep: bool) -> str:
+    verb = "keep" if keep else "free"
+    if len(pos) != 3:
+        raise ToolError(f'usage: cloud {verb} <computer> files|apps "<top-level name>"')
+    owner_assistant_only(f"cloud {verb}")
+    body = {"device": _computer(pos[0]), "folder": _folder_arg(pos[1]), "name": _top_name(pos[2]), "keep": keep}
+    st, res = call("POST", "/api/cloud/keep", body, timeout=30)
+    res = need_ok(st, res, f"cloud {verb}")
+    return (f"{res.get('text') or 'asked'} (request {res.get('request_id')}; follow it with: "
+            f"python hubtool.py cloud pcs {pos[0]})")
+
+
+def cloud_restore(pos: list) -> str:
+    if len(pos) < 2:
+        raise ToolError("usage: cloud restore files|apps <id> [<id> ...]")
+    owner_assistant_only("cloud restore")
+    folder = _folder_arg(pos[0])
+    ids = [str(x) for x in pos[1:]]
+    if len(ids) > DELETED_ID_MAX or any(not x or len(x) > 2000 for x in ids):
+        raise ToolError("bad ids (copy them from: python hubtool.py cloud deleted ...)")
+    st, res = call("POST", "/api/cloud/restore", {"folder": folder, "ids": ids}, timeout=120)
+    res = need_ok(st, res, "cloud restore")
+    if res.get("state") == "restoring":
+        return f"restoring many files in the background (job {res.get('job')}); they reappear within minutes"
+    out = [f"restored {res.get('restored_count', len(res.get('restored') or []))} file(s) in {CLOUD_LABELS[folder]}"]
+    for p in (res.get("restored") or [])[:50]:
+        out.append(f"  {p if isinstance(p, str) else p.get('path', p)}")
+    for s in (res.get("skipped") or [])[:20]:
+        if isinstance(s, dict):
+            out.append(f"  skipped {s.get('path')}: {s.get('why')}")
+    for e in (res.get("errors") or [])[:20]:
+        if isinstance(e, dict):
+            out.append(f"  could not restore {e.get('path')}: {e.get('why')}")
+    return "\n".join(out)
+
+
+def cmd_cloud(args):
+    pos, o = split_opts(args, {"pc": False})
+    if not pos:
+        raise ToolError("usage: cloud list|pcs|vaults|deleted|keep|free|restore ...")
+    sub, rest = pos[0], pos[1:]
+    if o["pc"] is not None and sub != "list":
+        raise ToolError("--pc goes with cloud list only")
+    if sub == "list":
+        return cloud_list(rest, o["pc"])
+    if sub == "pcs":
+        return cloud_pcs(rest)
+    if sub == "vaults":
+        return cloud_vaults(rest)
+    if sub == "deleted":
+        return cloud_deleted(rest)
+    if sub in ("keep", "free"):
+        return cloud_keep(rest, sub == "keep")
+    if sub == "restore":
+        return cloud_restore(rest)
+    raise ToolError("not allowed")
+
+
+def _device_id_of(name: str) -> tuple:
+    """(Syncthing device id, display name) of a joined computer, by name, computer name or id (prefix of 7+)."""
+    st, res = call("GET", "/api/agents", timeout=30)
+    res = need_ok(st, res, "pc")
+    low = name.lower()
+    for a in res.get("agents") or []:
+        dev = str(a.get("device_id") or "")
+        names = {str(a.get("name") or "").lower(), str(a.get("computer") or "").lower()}
+        if low in names or dev.upper() == name.upper() or (len(name) >= 7 and dev.upper().startswith(name.upper())):
+            return dev, str(a.get("computer") or a.get("name") or dev[:7])
+    raise ToolError(f"no joined computer called {name} (see: python hubtool.py devices)")
+
+
+def cmd_pc(args):
+    if len(args) != 2 or args[1] not in ("pause", "resume"):
+        if len(args) == 2:
+            raise ToolError("not allowed")
+        raise ToolError("usage: pc <computer> pause|resume")
+    owner_assistant_only(f"pc {args[1]}")
+    dev, shown = _device_id_of(_computer(args[0]))
+    paused = args[1] == "pause"
+    st, res = call("POST", "/api/simple/pause", {"device": dev, "paused": paused}, timeout=30)
+    res = need_ok(st, res, f"pc {args[1]}")
+    if paused:
+        return (f"Paused uploading between {shown} and the server (the server keeps everything it already has; "
+                f"{shown} keeps working on its own files). Resume with: python hubtool.py pc {args[0]} resume")
+    return f"Resumed: {shown} sends and receives with the server again."
+
+
+# ---- the nightly upgrade check (review 2026-12-10: it asks no chat questions; the owner asks Claude in the app) ---
+
+IDEA_RE = re.compile(r"^p-[a-z0-9-]{1,80}$")
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def upgrades_status() -> str:
+    st, res = call("GET", "/api/upgrades", timeout=30)
+    res = need_ok(st, res, "upgrades")
+    out = []
+    last = res.get("last_run") or {}
+    if last:
+        out.append(f"Last check: {_when(last.get('finished') or last.get('started'))} - {last.get('summary_line') or ''}")
+    else:
+        out.append("No upgrade check has run yet.")
+    if res.get("running"):
+        out.append(f"A check is running now ({(res['running'] or {}).get('phase') or 'working'}).")
+    if res.get("next_run"):
+        out.append(f"Next check: {_when(res['next_run'])}")
+    w = res.get("waiting_for_ok")
+    if w:
+        out.append(f"Waiting for the owner's OK (every test passed): {w.get('title')} "
+                   f"(until {_when(w.get('expires'))}). Answer: python hubtool.py upgrades do ready | "
+                   "python hubtool.py upgrades no ready")
+    props = res.get("proposals") or []
+    if props:
+        out.append(f"Ideas from other projects ({len(props)}; nothing is installed unless the owner says do it):")
+        for p in props[:20]:
+            out.append(f"  {p.get('id')}: {p.get('title')} - from {p.get('repo')} ({p.get('url')}). "
+                       f"{str(p.get('plain') or '')[:300]} Risk: {p.get('risk')}.")
+    else:
+        out.append("No open ideas from other projects.")
+    if res.get("reports"):
+        out.append("Reports: " + ", ".join(res["reports"][:10]) + " (python hubtool.py upgrades report [date])")
+    return "\n".join(out)
+
+
+def upgrades_report(pos: list) -> str:
+    if len(pos) > 1 or (pos and not DATE_RE.match(pos[0])):
+        raise ToolError("usage: upgrades report [YYYY-MM-DD]")
+    q = "?" + urllib.parse.urlencode({"date": pos[0]}) if pos else ""
+    st, res = call("GET", "/api/upgrades/report" + q, timeout=30)
+    res = need_ok(st, res, "upgrades report")
+    md = str(res.get("markdown") or "")
+    return md if len(md) <= 20000 else md[-20000:]
+
+
+def upgrades_answer(pos: list, choice: str) -> str:
+    if len(pos) != 1 or not (pos[0] == "ready" or IDEA_RE.match(pos[0])):
+        raise ToolError(f"usage: upgrades {choice} ready|<idea id> (the ids are in: python hubtool.py upgrades)")
+    owner_assistant_only(f"upgrades {choice}")
+    st, res = call("POST", "/api/upgrades/answer", {"id": pos[0], "choice": choice}, timeout=30)
+    res = need_ok(st, res, f"upgrades {choice}")
+    return str(res.get("text") or "done")
+
+
+def cmd_upgrades(args):
+    pos, _o = split_opts(args, {})
+    if not pos:
+        return upgrades_status()
+    sub, rest = pos[0], pos[1:]
+    if sub == "report":
+        return upgrades_report(rest)
+    if sub in ("do", "no"):
+        return upgrades_answer(rest, sub)
+    raise ToolError("not allowed")
+
+
 COMMANDS = {"ping": cmd_ping, "status": cmd_status, "devices": cmd_devices, "logs": cmd_logs, "agent": cmd_agent,
-            "st": cmd_st, "app": cmd_app, "say": cmd_say, "ask": cmd_ask, "resolve": cmd_resolve}
+            "st": cmd_st, "app": cmd_app, "say": cmd_say, "ask": cmd_ask, "resolve": cmd_resolve,
+            "cloud": cmd_cloud, "pc": cmd_pc, "upgrades": cmd_upgrades}
 
 
 def main(argv=None) -> int:

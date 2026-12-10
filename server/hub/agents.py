@@ -41,7 +41,9 @@ from .web import File, HttpError, json_body
 DEVICE_ID_RE = re.compile(r"^[A-Z2-7]{7}(-[A-Z2-7]{7}){7}$")
 FOLDER_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 NAME_RE = re.compile(r"^[A-Za-z0-9._ -]{1,64}$")
-ACTIONS = ("ping", "diag", "rescan", "restart-sync", "pause-all", "resume-all", "start-sync")
+ACTIONS = ("ping", "diag", "rescan", "restart-sync", "pause-all", "resume-all", "start-sync",
+           "send-rt-book",   # 2026-12-10 agent 1.0.2: copy the PC's Reverse Trading book (no tokens) to the server
+           "keep")           # v2 H12.2-H12.4 (hub\clouddrive.py): keep an entry on a PC / free up space (agent 2.0.0)
 STATES = ("idle", "syncing", "error", "paused", "needs_you", "starting")
 REPORT_MAX = 64 * 1024
 RESULT_BODY_MAX = 1024 * 1024
@@ -592,6 +594,9 @@ class Agents:
     @staticmethod
     def clean_args(action: str, args) -> dict:
         args = args if isinstance(args, dict) else {}
+        if action == "keep":
+            from .clouddrive import clean_keep_args     # v2: {"folder","name","keep","request_id"?,"rename_from"?}
+            return clean_keep_args(args)
         if action == "rescan":
             folder = str(args.get("folder") or "").strip()
             if folder:

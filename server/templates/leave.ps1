@@ -7,6 +7,10 @@
     this computer (POST /api/devices/<id>/remove) and renames client.json to client.json.left (so the apps on this PC
     stop acting as Home Cloud clients). Every file stays where it is - nothing in your folders is deleted.
     Autostarts of Reverse Trading / Hankotrade that the join parked stay parked; they are listed (never put back here).
+    v2: the Home Cloud desktop app is asked to close (it closes by itself only while its window is hidden; an open
+    window is left to the owner), and its shortcuts ("Home Cloud" in the Start menu and on the Desktop, "Home Cloud
+    Files" on the Desktop) are removed when they point into this Home Cloud. The app's files stay in
+    %LOCALAPPDATA%\Programs\Home Cloud (where the agent installed it).
 
     Parameters: -ClientHome <dir> (default: the folder this script is in, else %USERPROFILE%\HomeCloudAgent),
                 -KeepServerEntry (do not tell the server), -Library (define functions only; for tests).
@@ -89,6 +93,112 @@ function Get-HlStartup {
     $s = [Environment]::GetFolderPath('Startup')
     if (-not $s) { $s = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup' }
     return $s
+}
+
+function Get-HlDesktop {
+    if ($env:HUB_STAGING -eq '1') {
+        if ($env:HOMECLOUD_TEST_DESKTOP) { return $env:HOMECLOUD_TEST_DESKTOP }
+        return (Join-Path $env:USERPROFILE 'Desktop')
+    }
+    $d = [Environment]::GetFolderPath('Desktop')
+    if (-not $d) { $d = Join-Path $env:USERPROFILE 'Desktop' }
+    return $d
+}
+
+function Get-HlPrograms {
+    if ($env:HUB_STAGING -eq '1') {
+        if ($env:HOMECLOUD_TEST_STARTMENU) { return $env:HOMECLOUD_TEST_STARTMENU }
+        return (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs')
+    }
+    $d = [Environment]::GetFolderPath('Programs')
+    if (-not $d) { $d = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs' }
+    return $d
+}
+
+function Get-HlLnkTarget {
+    param([string]$Path)
+    $sh = New-Object -ComObject WScript.Shell
+    try { return [string]$sh.CreateShortcut($Path).TargetPath } catch { return '' }
+    finally { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($sh) }
+}
+
+function Test-HlUnder {
+    param([string]$Child, [string]$Parent)
+    if (-not $Child -or -not $Parent) { return $false }
+    try {
+        $c = ([System.IO.Path]::GetFullPath($Child)).TrimEnd('\').ToLowerInvariant()
+        $p = ([System.IO.Path]::GetFullPath($Parent)).TrimEnd('\').ToLowerInvariant()
+        return ($c -eq $p -or $c.StartsWith($p + '\'))
+    } catch { return $false }
+}
+
+function Get-HlAppRoot {
+    <# where the agent installs the Home Cloud app (the live 1.0.1 installer): %LOCALAPPDATA%\Programs\Home Cloud with
+       the app in \app; the app keeps its presence / quit-for-update files in \state\app #>
+    return (Join-Path $env:LOCALAPPDATA 'Programs\Home Cloud')
+}
+
+function Stop-HlApp {
+    <# v2: asks the Home Cloud app to close (state\app\quit-for-update.json, restart false). The app honours it only
+       while its window is hidden (started with --with-tray and closed to the tray); an open window is the owner's and
+       is never closed. Returns 'not running' | 'closed' | 'still open' #>
+    param([string]$Root = '')
+    if (-not $Root) { $Root = Get-HlAppRoot }
+    $ctl = Join-Path $Root 'state\app'
+    $pres = Join-Path $ctl 'presence.json'
+    $pre = (Join-Path $Root 'app').TrimEnd('\') + '\'
+    $appPid = 0
+    if ([System.IO.File]::Exists($pres)) {
+        try { $appPid = [int](ConvertFrom-Json ([System.IO.File]::ReadAllText($pres))).pid } catch { $appPid = 0 }
+    }
+    $proc = $null
+    if ($appPid -gt 0) {
+        $proc = Get-Process -Id $appPid -ErrorAction SilentlyContinue
+        if ($proc -and $proc.ProcessName -ne 'Home Cloud') { $proc = $null }
+    }
+    if (-not $proc) {
+        # no presence file: is the installed app running anyway? Then its window is treated as open.
+        foreach ($p in @(Get-Process -Name 'Home Cloud' -ErrorAction SilentlyContinue)) {
+            $pp = $null
+            try { $pp = $p.Path } catch { }
+            if ($pp -and $pp.StartsWith($pre, [System.StringComparison]::OrdinalIgnoreCase)) { return 'still open' }
+        }
+        return 'not running'
+    }
+    [void][System.IO.Directory]::CreateDirectory($ctl)
+    $req = [ordered]@{ id = ('leave-{0}' -f [DateTime]::UtcNow.ToString('yyyyMMddHHmmss')); at = [int64][Math]::Floor(([DateTimeOffset]::UtcNow).ToUnixTimeMilliseconds() / 1000)
+                      by = 'leave'; restart = $false; reason = 'This computer is leaving Home Cloud' }
+    $f = Join-Path $ctl 'quit-for-update.json'
+    [System.IO.File]::WriteAllText($f + '.tmp', (ConvertTo-Json -InputObject $req -Compress), (New-Object System.Text.UTF8Encoding($false)))
+    if ([System.IO.File]::Exists($f)) { [System.IO.File]::Delete($f) }
+    [System.IO.File]::Move($f + '.tmp', $f)
+    for ($i = 0; $i -lt 40; $i++) {
+        Start-Sleep -Milliseconds 250
+        if ($proc.HasExited) { return 'closed' }
+    }
+    # a visible window is the owner's: it is not closed behind their back (the request is withdrawn)
+    if ([System.IO.File]::Exists($f)) { try { [System.IO.File]::Delete($f) } catch { } }
+    return 'still open'
+}
+
+function Remove-HlShortcuts {
+    <# v2: the app's "Home Cloud" shortcuts and the Desktop "Home Cloud Files" link - only those pointing into this
+       Home Cloud (the installed app, or the files folder of client.json). Returns the names removed. #>
+    param([string]$Dir, [string]$FilesRoot, [string]$AppRoot = '')
+    if (-not $AppRoot) { $AppRoot = Get-HlAppRoot }
+    $appDir = Join-Path $AppRoot 'app'
+    $out = @()
+    $list = @(@{ path = (Join-Path (Get-HlPrograms) 'Home Cloud.lnk'); under = $appDir },
+              @{ path = (Join-Path (Get-HlDesktop) 'Home Cloud.lnk'); under = $appDir })
+    if ($FilesRoot) { $list += @{ path = (Join-Path (Get-HlDesktop) 'Home Cloud Files.lnk'); under = $FilesRoot } }
+    foreach ($s in $list) {
+        if (-not [System.IO.File]::Exists($s.path)) { continue }
+        $t = Get-HlLnkTarget $s.path
+        if (Test-HlUnder $t $s.under) {
+            try { [System.IO.File]::Delete($s.path); $out += $s.path } catch { }
+        }
+    }
+    return , $out
 }
 
 function Show-HlParked {
@@ -210,6 +320,13 @@ function Invoke-HlLeave {
     Write-HlSay ('- Home Cloud agent: ' + $a)
     $s = Stop-HlSyncthing -Dir $dir -Gui $gui -ApiKey $key
     Write-HlSay ('- Syncthing: ' + $s)
+    # v2: the desktop app and its shortcuts
+    $ap = Stop-HlApp
+    if ($ap -eq 'still open') { Write-HlSay '- The Home Cloud app window is open: close it yourself.' 'Yellow' }
+    else { Write-HlSay ('- Home Cloud app: ' + $ap) }
+    $filesRoot = ''
+    try { if ($c.folders -and $c.folders.files) { $filesRoot = [string]$c.folders.files } } catch { }
+    foreach ($r in @(Remove-HlShortcuts -Dir $dir -FilesRoot $filesRoot)) { Write-HlSay ('- Removed the shortcut ' + $r) }
     $startup = Get-HlStartup
     $lnk = Join-Path $startup 'Home Cloud.lnk'
     if ([System.IO.File]::Exists($lnk)) { [System.IO.File]::Delete($lnk); Write-HlSay '- Removed Startup\Home Cloud.lnk' }

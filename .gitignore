@@ -12,7 +12,10 @@ trash/
 downloads/
 agent/
 assistant/
-doctor/
+# the doctor's two source files are part of the code (hub\doctor.py copies them into a home's doctor\); its runs are not
+**/doctor/*
+!server/doctor/CLAUDE.md
+!server/doctor/hubtool.py
 data/
 hub.json
 engine.json

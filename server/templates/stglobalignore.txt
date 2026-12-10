@@ -1,3 +1,4 @@
-// Server Hub - SHARED extra ignore rules for this folder (synced to every computer).
+// Home Cloud - SHARED extra ignore rules for this folder (synced to every computer).
 // The mandatory rules (data, secrets, .git, caches) live in each computer's local .stignore and cannot be undone here.
 // Add one Syncthing pattern per line below; use "/" as the separator.
+// Do not add "!" lines here: on a PC they would also download those files out of entries it keeps in the cloud only.

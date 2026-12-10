@@ -1,14 +1,43 @@
-// Server Hub - MANDATORY rules for this Apps folder. LOCAL to this computer, never synced; rewritten by the hub/join script.
-// Shared extra rules go in .stglobalignore (included at the end). First match wins.
-!.env.example
-!.env.sample
+// Server Hub - MANDATORY rules for this Apps folder. LOCAL to this computer, never synced; rewritten by the hub/join script/agent.
+// Shared extra rules go in .stglobalignore (included below). First match wins.
+// 0 never synced: this computer's keep list and Obsidian's per-machine files (window layout, cache), any depth
+/.stkeep
+(?d).obsidian/workspace*.json
+(?d).obsidian/cache
 // 1 runtime state (tokens, account state, logs, crash reports) - any depth, no (?d): a remote delete never removes it
 data
 /*/.runtime
 /*/logs
-// 2 secrets by name, any depth
+// 2 secrets by name, any depth. ".env.<anything>" is ignored EXCEPT .env.example and .env.sample (templates without
+// secrets: they do sync). Spelled out without a "!" line on purpose: a "!" line would also pull those two files (and
+// create their folders) out of entries that a computer keeps in the cloud only.
 .env
-.env.*
+.env.
+.env.[!es]*
+.env.e
+.env.e[!x]*
+.env.ex
+.env.ex[!a]*
+.env.exa
+.env.exa[!m]*
+.env.exam
+.env.exam[!p]*
+.env.examp
+.env.examp[!l]*
+.env.exampl
+.env.exampl[!e]*
+.env.example?*
+.env.s
+.env.s[!a]*
+.env.sa
+.env.sa[!m]*
+.env.sam
+.env.sam[!p]*
+.env.samp
+.env.samp[!l]*
+.env.sampl
+.env.sampl[!e]*
+.env.sample?*
 *.pem
 *.key
 *.pfx
@@ -60,3 +89,12 @@ hanko.json
 (?d)desktop.ini
 (?d).DS_Store
 #include .stglobalignore
+// ==== Home Cloud keep section (PCs only: the server's copy of this file ends above this line) ====
+// Always kept on every PC:
+!/.stglobalignore
+!/SERVER-APPS.md
+!/CLAUDE.md
+// Kept on this PC: one "!/<name>" line per top-level entry, written by the Home Cloud agent (.stkeep is never synced)
+#include .stkeep
+// Everything else at the top level stays in the cloud only on this PC (not downloaded, never deleted on the server)
+/*

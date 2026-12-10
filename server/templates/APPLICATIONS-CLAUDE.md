@@ -78,6 +78,26 @@ and may be replaced by it: do not edit it here.
     or any `data\` folder. To ignore more files on every computer, add Syncthing patterns to `.stglobalignore` in the top
     of this folder. `.git`, `.venv`, `node_modules`, `__pycache__`, `*.log`, `*.tmp` and `*.lnk` never sync, so each PC
     keeps its own git history and environments.
+16. **A change never reloads the whole page.** When a running app changes, the owner must not see a reload or a flash,
+    and must not lose what they typed or where they scrolled: only the changed part of the page is swapped. Build a page
+    as a small shell plus features and use Home Cloud's `livepatch.js`: copy `http://asus:8790/web/lib/livepatch.js` into
+    the app's own folder (for example `web\lib\livepatch.js`; the gateway sends no CORS headers, so a page cannot load it
+    from the hub). The app serves `GET /api/ui/manifest`, `GET /api/ui/wait?since=<hash>` (answers as soon as the
+    manifest changes, else after at most 25 s) and each feature version at `/app/features/<name>/<hash>/index.js`, which
+    exports `meta`, `mount(el, api, prevState)`, `unmount()` and `handover()`. Mark inputs and scroll boxes with
+    `data-lp-key`. Never call `location.reload()` (or load the same page again) in app code; a changed page shell may
+    reload only while the page is hidden, after `lp.saveAll()`. Reverse Trading and Trading View Copy keep their own
+    `shell.js`, which follows the same rule. Details: section "Changing a page without reloading" below.
+17. **Claude inside an app uses Home Cloud's Claude.** Never call `claude -p` with no tools, a few lines of text and no
+    memory: Claude then cannot look at anything, forgets what was said and has to guess (that is why a Claude inside an
+    app can seem much worse than Claude Code). The app's server (not the page) sends the owner's message to
+    `http://127.0.0.1:8790/api/assistant/send` (POST, header `X-HUB: 1`, body with `session`, `text` and `app`, the
+    app's manifest `id`), keeps the returned `session` with that chat and sends it with every later message, and reads
+    the answer with `GET http://127.0.0.1:8790/api/assistant/poll?session=<id>&after=<seq>&wait=20`. Claude then works
+    as it does in a terminal: it reads the app's files and status and remembers the whole conversation. An app that
+    must get a fixed answer format may run Claude Code itself, but only the same way: read tools, the app folder and a
+    `CLAUDE.md`, the context as files it can open, `--resume` with the same session for the whole chat, effort high, the
+    answer from the last `result` message, checked. Details: section "Claude inside an app" below.
 <!-- rules:end -->
 
 ## Manifest example (`server-app.json`, fallback copy)

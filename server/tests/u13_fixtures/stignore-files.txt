@@ -1,0 +1,28 @@
+// Server Hub - MANDATORY rules for this Files folder. LOCAL to this computer, never synced; rewritten by the hub/join script/agent.
+// Shared extra rules go in .stglobalignore (included below). First match wins.
+// Never synced: this computer's keep list and Obsidian's per-machine files (window layout, cache), any depth
+/.stkeep
+(?d).obsidian/workspace*.json
+(?d).obsidian/cache
+(?d)~$*
+(?d)*.tmp
+(?d)*.crdownload
+(?d)*.part
+(?d)*.hubpart
+(?d)*.hubtmp
+(?d)Thumbs.db
+(?d)desktop.ini
+(?d).DS_Store
+(?d)__pycache__
+(?d)node_modules
+(?d).venv
+.git
+#include .stglobalignore
+// ==== Home Cloud keep section (PCs only: the server's copy of this file ends above this line) ====
+// Always kept on every PC (.server carries the trading engine claim between a PC and the server: never cloud-only):
+!/.stglobalignore
+!/.server
+// Kept on this PC: one "!/<name>" line per top-level entry, written by the Home Cloud agent (.stkeep is never synced)
+#include .stkeep
+// Everything else at the top level stays in the cloud only on this PC (not downloaded, never deleted on the server)
+/*

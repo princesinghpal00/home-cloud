@@ -19,8 +19,18 @@ Routes (POSTs need X-HUB: 1, spec 7 web security applies):
 CLI: hub.py join-code [--files|--no-files] [--apps|--no-apps] [--apps-path P] [--json]
 
 state\\devices.json = {"schema":1,"devices":{<device_id>: {"name","computer","device_id","folders","seed","paired_at",
-  "folder_types","review","detect","code","rejoined_at"}}} (H8). Removed devices are deleted from it and appended to
-state\\devices-removed.jsonl. ctx.pairing is the Pairing object.
+  "folder_types","review","detect","code","rejoined_at","keep","keep_requests"}}} (H8). Removed devices are deleted
+from it and appended to state\\devices-removed.jsonl. ctx.pairing is the Pairing object.
+
+Home Cloud v2 (U12, addendum v2 H12):
+- "keep" = {"apps": [top-level names] | null, "files": [...] | null, "at", "source": "agent|api"}: what that PC keeps
+  (downloads and uploads) at the top level of each linked folder. null = unknown: a v1 agent (no keep section, the
+  PC syncs everything). Written from the agent's report (hub.clouddrive copies report["keep"] here) and kept on a
+  re-join. "keep_requests" = the owner's pending "Keep on this PC" / "Free up space" requests (hub.clouddrive).
+- GET /ignore/<kind>/<server|pc|local|shared>.txt: "pc" is the PC variant with the keep section (H12.2), "server"
+  (== "local", the v1 name) the mandatory rules only.
+- Join defaults: the "files" folder of a new PC is %USERPROFILE%\\Home Cloud (FILES_DIR_NAME; rendered into join.ps1
+  as __HC_FILES_DIR__ when the template has it, and returned by POST /api/pair as "files_default").
 """
 from __future__ import annotations
 
@@ -36,8 +46,9 @@ from pathlib import Path
 
 from . import __version__
 from . import state as _state
-from .ignore import read_template, write_folder_ignores
+from .ignore import read_template, valid_keep_name, write_folder_ignores
 from .st import STError, versioning_simple
+from .stproc import server_versioning
 from .web import HttpError, json_body
 
 DEVICE_ID_RE = re.compile(r"^[A-Z2-7]{7}(-[A-Z2-7]{7}){7}$")
@@ -68,6 +79,15 @@ ST_INTERNAL = {".stfolder", ".stignore", ".stglobalignore", ".stversions"}
 TEMPLATE_PLACEHOLDERS = ("__HC_CODE__", "__HC_SERVER__", "__HC_ST_SHA256__", "__HC_ST_VERSION__", "__HC_ST_SIZE__",
                          "__HC_WANT_FILES__", "__HC_WANT_APPS__", "__HC_APPS_PATH_B64__", "__HC_EXPIRES__",
                          "__HC_HUB_VERSION__")
+# v2: rendered only when the join.ps1 template contains them (the v1 template does not)
+OPTIONAL_PLACEHOLDERS = ("__HC_FILES_DIR__",)
+# H12.6: the app's own folder on every PC, linked as "files": %USERPROFILE%\Home Cloud
+FILES_DIR_NAME = "Home Cloud"
+FILES_DEFAULT = "%USERPROFILE%\\" + FILES_DIR_NAME
+IGNORE_PARTS = ("local", "shared", "server", "pc")
+KEEP_FOLDERS = ("apps", "files")           # folders with a per-PC keep list (H12.2)
+KEEP_NAMES_MAX = 20000                     # names per folder kept in devices.json
+KEEP_REQUESTS_MAX = 200                    # pending/finished keep requests kept per device
 
 
 # ---- small helpers ---------------------------------------------------------------------------------------------
@@ -367,6 +387,91 @@ class Pairing:
                 return True
         return False
 
+    # -- keep lists (v2 H12.2) --
+    @staticmethod
+    def clean_keep_names(names) -> list | None:
+        """A keep list as stored: valid top-level names (ignore.valid_keep_name), de-duplicated case-insensitively,
+        order kept, at most KEEP_NAMES_MAX. None stays None (unknown / v1 agent: the PC syncs everything)."""
+        if names is None:
+            return None
+        if not isinstance(names, (list, tuple)):
+            return []
+        out, seen = [], set()
+        for n in names:
+            if not valid_keep_name(n):
+                continue
+            k = n.lower()
+            if k in seen:
+                continue
+            seen.add(k)
+            out.append(n)
+            if len(out) >= KEEP_NAMES_MAX:
+                break
+        return out
+
+    def keep_lists(self, dev: str) -> dict:
+        """{"apps": [...]|None, "files": [...]|None, "at", "source"} for a joined device (KeyError if unknown)."""
+        rec = self.devices().get(str(dev or "").upper())
+        if rec is None:
+            raise KeyError(f"unknown device {dev}")
+        k = rec.get("keep") if isinstance(rec.get("keep"), dict) else {}
+        out = {f: self.clean_keep_names(k.get(f)) if f in k else None for f in KEEP_FOLDERS}
+        out["at"] = k.get("at")
+        out["source"] = k.get("source")
+        return out
+
+    def set_keep_lists(self, dev: str, lists: dict, source: str = "agent") -> bool:
+        """Store the keep lists a PC reported (only the folders given; a folder given as None means "unknown"). Returns
+        True when devices.json changed. KeyError for an unknown device."""
+        dev = str(dev or "").upper()
+        if dev not in self.devices():
+            raise KeyError(f"unknown device {dev}")
+        clean = {f: self.clean_keep_names(lists.get(f)) for f in KEEP_FOLDERS if isinstance(lists, dict) and f in lists}
+        changed = {"v": False}
+
+        def f(devs):
+            r = devs.get(dev)
+            if not isinstance(r, dict):
+                return
+            k = dict(r.get("keep")) if isinstance(r.get("keep"), dict) else {}
+            before = {x: k.get(x) for x in KEEP_FOLDERS}
+            k.update(clean)
+            if {x: k.get(x) for x in KEEP_FOLDERS} != before or "source" not in k:
+                k["at"] = self.clock()
+                k["source"] = str(source)[:16]
+                r["keep"] = k
+                changed["v"] = True
+        if clean:
+            self._update_devices(f)
+        return changed["v"]
+
+    def keep_requests(self, dev: str) -> list:
+        rec = self.devices().get(str(dev or "").upper()) or {}
+        return [dict(x) for x in (rec.get("keep_requests") or []) if isinstance(x, dict)]
+
+    def update_keep_requests(self, dev: str, fn) -> list:
+        """Read-modify-write the device's keep_requests list under the devices.json lock: fn(list) mutates or returns a
+        new list. Finished requests beyond KEEP_REQUESTS_MAX (oldest first) are dropped. Returns the new list."""
+        dev = str(dev or "").upper()
+        holder = {"out": []}
+
+        def f(devs):
+            r = devs.get(dev)
+            if not isinstance(r, dict):
+                raise KeyError(f"unknown device {dev}")
+            reqs = [x for x in (r.get("keep_requests") or []) if isinstance(x, dict)]
+            res = fn(reqs)
+            reqs = res if isinstance(res, list) else reqs
+            if len(reqs) > KEEP_REQUESTS_MAX:
+                open_ = [x for x in reqs if x.get("state") in ("queued", "sent")]
+                closed = [x for x in reqs if x.get("state") not in ("queued", "sent")]
+                room = max(0, KEEP_REQUESTS_MAX - len(open_))
+                reqs = open_ + (closed[-room:] if room else [])
+            r["keep_requests"] = reqs
+            holder["out"] = [dict(x) for x in reqs]
+        self._update_devices(f)
+        return holder["out"]
+
     # -- rendering --
     def exe_meta(self) -> dict:
         kp = self.ctx.stproc
@@ -398,6 +503,7 @@ class Pairing:
             "__HC_APPS_PATH_B64__": base64.b64encode(apps_path.encode("utf-8")).decode("ascii"),
             "__HC_EXPIRES__": str(int(float(rec.get("expires_at") or 0))),
             "__HC_HUB_VERSION__": __version__,
+            "__HC_FILES_DIR__": FILES_DIR_NAME,
         }
         for k, v in values.items():
             if not ps_single_quoted_ok(v):
@@ -458,7 +564,9 @@ class Pairing:
         else:
             path, kind, keep = p.extra_ws / label, "single", 10
         write_folder_ignores(path, kind)
-        st.add_folder(fid, path, label, "sendreceive", versioning_simple(keep, 30))
+        # v2 H12.5: the server's apps/files folders use the trashcan versioner (30 days); rt/app-* stay as v1
+        versioning = server_versioning() if fid in ("apps", "files") else versioning_simple(keep, 30)
+        st.add_folder(fid, path, label, "sendreceive", versioning)
         cfgs.update(self._folder_cfgs(st))
         self.log.info("asus folder %s created at %s", fid, path)
         return str(path)
@@ -549,6 +657,10 @@ class Pairing:
                    "detect": _clip_detect(detect)}
             if prev:
                 rec["rejoined_at"] = now
+                # v2: what this PC keeps survives a re-join (a repair must not turn kept folders cloud-only)
+                for k in ("keep", "keep_requests"):
+                    if k in prev:
+                        rec[k] = prev[k]
             self._update_devices(lambda devs: devs.__setitem__(dev, rec))
 
             def mark(d):
@@ -569,10 +681,15 @@ class Pairing:
         self._chat(f"{name} joined Home Cloud ({', '.join(f['label'] for f in out_folders)})."
                    if not prev else f"{name} ran the join line again (repair); its folders start receive-only "
                                     f"until it has caught up.")
+        prev_keep = prev.get("keep") if isinstance(prev.get("keep"), dict) else {}
         return {"ok": True, "server_device_id": me, "server_name": addr.get("name") or "asus",
                 "server_fqdn": addr.get("fqdn") or DEFAULT_FQDN, "addresses": list(addr["addresses"]),
                 "folders": out_folders, "seed": seed, "rejoin": bool(prev), "name": name,
-                "hub_version": __version__, "warnings": warnings}
+                "hub_version": __version__, "warnings": warnings,
+                # v2 (H12.2 / H12.6): the PC writes the "pc" ignore variant (keep section) and links its own
+                # %USERPROFILE%\Home Cloud as "files"; a re-join gets back the keep lists the hub knew
+                "ignore_variant": "pc", "files_default": FILES_DEFAULT, "files_dir_name": FILES_DIR_NAME,
+                "keep": {f: self.clean_keep_names(prev_keep.get(f)) for f in KEEP_FOLDERS if f in prev_keep}}
 
     def _unignore(self, st, dev: str) -> None:
         try:
@@ -911,7 +1028,7 @@ def register(ctx, pg: Pairing) -> None:
     def ignore_file(req):
         kind = req["params"]["kind"]
         part = req["params"]["part"]
-        if kind not in ("apps", "single", "files") or part not in ("local.txt", "shared.txt"):
+        if kind not in ("apps", "single", "files") or not part.endswith(".txt") or part[:-4] not in IGNORE_PARTS:
             raise HttpError(404, "not found")
         return 200, read_template(kind, part[:-4]), "text/plain; charset=utf-8"
 

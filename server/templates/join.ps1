@@ -30,8 +30,18 @@
                                     never calls the real ScheduledTasks cmdlets
       HOMECLOUD_TAILSCALE_EXE       tailscale.exe stand-in (read-only "status --json")
       HOMECLOUD_TEST_WAIT_S         how long to wait for the first sync (default 300)
-    In staging every written path must be outside the real profile's HomeCloudAgent, Cloud, Desktop,
+    In staging every written path must be outside the real profile's HomeCloudAgent, Cloud, Home Cloud, Desktop,
     Documents, OneDrive, AppData and APPLICATIONS, and the hub must be on 127.0.0.1 (not a live port).
+
+    v2 (H12 / H13 / H14.6, the cloud drive):
+      - a new PC's files folder is %USERPROFILE%\Home Cloud (a re-run keeps the folder this PC already has; the agent
+        moves an EMPTY old folder there by itself, never one with the owner's files);
+      - the folders get the PC ignore layout (ignore/<kind>/pc.txt: the mandatory rules + the keep section). The keep
+        list .stkeep is written FIRST: on a PC that already has files it lists every top-level entry there now, so
+        nothing on this PC changes; everything else in the cloud stays cloud-only until it is opened or kept;
+      - the desktop app "Home Cloud" is installed from the hub (agent.ps1 -InstallApp; a failure is not fatal - the
+        agent installs it later by itself); Desktop shortcuts "Home Cloud" (the app) and "Home Cloud Files";
+      - client.json "shortcuts": false with -NoShortcuts (the agent then never makes shortcuts either).
 
     This file is pure ASCII on purpose (PowerShell 5.1 reads BOM-less files in the ANSI code page).
 #>
@@ -76,6 +86,15 @@ $script:HcUtf8 = New-Object System.Text.UTF8Encoding($false)
 $script:HcSecretPattern = '(?i)apikey|api-key|password|token|secret'
 $script:HcParkPattern = 'Reverse Trading|Hankotrade'   # money-8: autostarts parked until the guarded code is here
 $script:HcParkSuffix = '.homecloud-disabled'           # (same record and suffix as INTEGRATION-REPORT L5 step 4 / L8)
+# v2 (H12): the cloud drive. The same values as agent.ps1 and the hub (U12 pairing.FILES_DIR_NAME / ignore.py).
+$script:HcFilesDirName = 'Home Cloud'                  # a new PC's files folder: %USERPROFILE%\Home Cloud
+$script:HcKeepMarker = '// ==== Home Cloud keep section'
+$script:HcKeepEscape = '|'
+$script:HcKeepSpecial = '[]{}*?!,|'
+$script:HcMarkerNames = @('.stfolder', '.stignore', '.stkeep', '.stglobalignore', '.stversions')
+$script:HcKeepHeader = @(
+    '// Home Cloud keep list of this computer: what it keeps (downloads and uploads) at the top level of this',
+    '// folder. Written by the Home Cloud agent; never synced. Everything not listed stays in the cloud only.')
 
 # ------------------------------------------------------------------------------------------------ small helpers
 
@@ -458,7 +477,7 @@ function Test-HcInside {
 function Get-HcStagingForbidden {
     $real = Get-HcRealProfile
     $list = New-Object System.Collections.Generic.List[string]
-    foreach ($n in @('HomeCloudAgent', 'Cloud', 'OneDrive', 'Desktop', 'Documents', 'AppData', 'APPLICATIONS', 'ServerHub',
+    foreach ($n in @('HomeCloudAgent', 'Cloud', 'Home Cloud', 'OneDrive', 'Desktop', 'Documents', 'AppData', 'APPLICATIONS', 'ServerHub',
                      'ReverseTradingGateway', 'ServerApps', 'Downloads')) { $list.Add((Join-Path $real $n)) }
     foreach ($sf in @('Desktop', 'Startup', 'MyDocuments')) {
         try { $p = [Environment]::GetFolderPath($sf) } catch { $p = '' }
@@ -1430,24 +1449,176 @@ function Get-HcIgnoreLines {
     return , @($t -split "`r?`n")
 }
 
+# ------------------------------------------------------------------------------------------------ v2: keep list (H12.2)
+# The same rules as agent.ps1 (Test-HcKeepName, ConvertTo-HcKeepPattern, Get-HcKeepText, ConvertTo-HcTopRegex,
+# Get-HcKeepCandidates): the join writes the first .stkeep, the agent keeps it up to date with the same bytes.
+
+function Test-HcKeepName {
+    <# review 2026-12-10: a leading space or a trailing no-break space is fine (written as "[ ]" below); a name that
+       ends in a plain space or is only whitespace cannot exist on Windows #>
+    param([string]$Name)
+    if (-not $Name -or $Name.Length -gt 255) { return $false }
+    if ($Name -eq '.' -or $Name -eq '..' -or [int]$Name[$Name.Length - 1] -eq 32 -or $Name.Trim().Length -eq 0) { return $false }
+    foreach ($ch in $Name.ToCharArray()) { if ([int]$ch -lt 32 -or '/\<>:"|?*'.IndexOf($ch) -ge 0) { return $false } }
+    if ($script:HcMarkerNames -contains $Name.ToLowerInvariant()) { return $false }
+    return $true
+}
+
+function ConvertTo-HcKeepPattern {
+    <# whitespace at the start or the end as a one-character class ("[ ]"): Syncthing trims every ignore line #>
+    param([string]$Name)
+    $sb = New-Object System.Text.StringBuilder
+    $n = $Name.Length
+    $lead = 0
+    while ($lead -lt $n -and [char]::IsWhiteSpace($Name[$lead])) { $lead++ }
+    $tail = $n
+    while ($tail -gt $lead -and [char]::IsWhiteSpace($Name[$tail - 1])) { $tail-- }
+    for ($i = 0; $i -lt $n; $i++) {
+        $ch = $Name[$i]
+        if ($i -lt $lead -or $i -ge $tail) { [void]$sb.Append('[').Append($ch).Append(']'); continue }
+        if ($script:HcKeepSpecial.IndexOf($ch) -ge 0) { [void]$sb.Append($script:HcKeepEscape) }
+        [void]$sb.Append($ch)
+    }
+    return $sb.ToString()
+}
+
+function Get-HcKeepText {
+    <# .stkeep: the header, then one "!/<name>" line per name (UTF-8, LF; byte-for-byte U12 ignore.render_keep) #>
+    param([string[]]$Names)
+    $lines = New-Object System.Collections.Generic.List[string]
+    foreach ($h in $script:HcKeepHeader) { $lines.Add($h) }
+    $seen = @{}
+    foreach ($n in @($Names)) {
+        if (-not (Test-HcKeepName $n) -or $seen.ContainsKey($n)) { continue }
+        $seen[$n] = $true
+        $lines.Add('!/' + (ConvertTo-HcKeepPattern $n))
+    }
+    return (($lines.ToArray() -join "`n") + "`n")
+}
+
+function ConvertTo-HcTopRegex {
+    <# one ignore line -> a regex for the TOP-LEVEL names it ignores ('' when it cannot ignore one) #>
+    param([string]$Line)
+    $p = ([string]$Line).Trim()
+    if (-not $p -or $p.StartsWith('//') -or $p.StartsWith('#') -or $p.StartsWith('!')) { return '' }
+    while ($p.StartsWith('(?d)') -or $p.StartsWith('(?i)')) { $p = $p.Substring(4) }
+    if ($p.StartsWith('/')) { $p = $p.Substring(1) }
+    elseif ($p.StartsWith('**/')) { $p = $p.Substring(3) }
+    if (-not $p -or $p.Contains('/')) { return '' }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('^')
+    $i = 0
+    while ($i -lt $p.Length) {
+        $ch = [string]$p[$i]
+        if ($ch -eq $script:HcKeepEscape -and ($i + 1) -lt $p.Length) { [void]$sb.Append([regex]::Escape([string]$p[$i + 1])); $i += 2; continue }
+        if ($ch -eq '*') {
+            if (($i + 1) -lt $p.Length -and [string]$p[$i + 1] -eq '*') { [void]$sb.Append('.*'); $i += 2; continue }
+            [void]$sb.Append('[^/]*'); $i++; continue
+        }
+        if ($ch -eq '?') { [void]$sb.Append('[^/]'); $i++; continue }
+        if ($ch -eq '[') {
+            $j = $p.IndexOf(']', $i + 1)
+            if ($j -gt ($i + 1)) {
+                $cls = $p.Substring($i + 1, $j - $i - 1)
+                $neg = $false
+                if ($cls.StartsWith('!') -or $cls.StartsWith('^')) { $neg = $true; $cls = $cls.Substring(1) }
+                [void]$sb.Append('[')
+                if ($neg) { [void]$sb.Append('^') }
+                [void]$sb.Append($cls.Replace('\', '\\').Replace('[', '\[')).Append(']')
+                $i = $j + 1
+                continue
+            }
+        }
+        [void]$sb.Append([regex]::Escape($ch))
+        $i++
+    }
+    [void]$sb.Append('$')
+    return $sb.ToString()
+}
+
+function Get-HcKeepCandidates {
+    <# the top-level entries of a folder that go into its first keep list: everything except the Syncthing markers,
+       temp files and names these ignore lines ignore anyway; sorted by the lower-case name (as U12 sorts) #>
+    param([string]$Folder, [string[]]$IgnoreLines)
+    $rx = New-Object System.Collections.Generic.List[object]
+    foreach ($l in @($IgnoreLines)) {
+        $r = ConvertTo-HcTopRegex $l
+        if (-not $r) { continue }
+        try { $rx.Add((New-Object System.Text.RegularExpressions.Regex($r, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase))) } catch { }
+    }
+    $names = New-Object System.Collections.Generic.List[string]
+    $all = @()
+    try { $all = [System.IO.Directory]::GetFileSystemEntries($Folder) } catch { return , ([string[]]@()) }
+    foreach ($full in $all) {
+        $n = [System.IO.Path]::GetFileName($full)
+        if (-not (Test-HcKeepName $n)) { continue }
+        $low = $n.ToLowerInvariant()
+        if (($low.StartsWith('~syncthing~') -or $low.StartsWith('.syncthing.')) -and $low.EndsWith('.tmp')) { continue }
+        if ($low.EndsWith('.hc.tmp') -or $low.EndsWith('.hc.part') -or $low.StartsWith('.stignore.before-hub')) { continue }
+        $ign = $false
+        foreach ($r in $rx) { if ($r.IsMatch($n)) { $ign = $true; break } }
+        if ($ign) { continue }
+        $names.Add($n)
+    }
+    $arr = $names.ToArray()
+    if ($arr.Length -gt 1) {
+        $keys = [string[]]@($arr | ForEach-Object { $_.ToLowerInvariant() })
+        [System.Array]::Sort($keys, $arr, [System.StringComparer]::Ordinal)
+    }
+    return , ([string[]]$arr)
+}
+
+function Get-HcBuiltinKeepSection {
+    <# the keep section of U12's PC templates (used only when the hub has no pc.txt) #>
+    param([string]$Kind)
+    $always = '// Always kept on every PC:'
+    $alwaysLines = @('!/.stglobalignore', '!/SERVER-APPS.md', '!/CLAUDE.md')
+    if ($Kind -eq 'files') {
+        $always = '// Always kept on every PC (.server carries the trading engine claim between a PC and the server: never cloud-only):'
+        $alwaysLines = @('!/.stglobalignore', '!/.server')
+    }
+    $l = @('// ==== Home Cloud keep section (PCs only: the server''s copy of this file ends above this line) ====', $always) + $alwaysLines + @(
+        '// Kept on this PC: one "!/<name>" line per top-level entry, written by the Home Cloud agent (.stkeep is never synced)',
+        '#include .stkeep',
+        '// Everything else at the top level stays in the cloud only on this PC (not downloaded, never deleted on the server)',
+        '/*')
+    return $script:HcUtf8.GetBytes((($l -join "`n") + "`n"))
+}
+
 function Write-HcFolderIgnores {
     <# spec 3.3 + 6.2 step 5: exact template bytes (+ first lines) as .stignore; .stglobalignore from the template when
        missing; an existing foreign .stignore is renamed to .stignore.before-hub and its extra lines are appended to
-       .stglobalignore. Returns @{changed; renamed; migrated} #>
+       .stglobalignore. v2 (H12.2): a template with "#include .stkeep" (the PC layout) gets the folder's keep list
+       .stkeep FIRST when it has none - every top-level entry present now, so nothing on this PC changes (Syncthing
+       stops a folder whose #include file is missing). Returns @{changed; renamed; migrated; kept (-1 = not written)} #>
     param([string]$Folder, [byte[]]$Local, [byte[]]$Shared, [string[]]$FirstLines = @())
-    $res = @{ changed = $false; renamed = ''; migrated = @() }
+    $res = @{ changed = $false; renamed = ''; migrated = @(); kept = -1 }
     if (-not [System.IO.Directory]::Exists($Folder)) { [void][System.IO.Directory]::CreateDirectory($Folder) }
     $prefix = ''
     foreach ($l in @($FirstLines)) { if ($l) { $prefix += ($l + "`n") } }
     [byte[]]$want = $script:HcUtf8.GetBytes($prefix) + $Local
     $p = Join-Path $Folder '.stignore'
     $g = Join-Path $Folder '.stglobalignore'
+    $k = Join-Path $Folder '.stkeep'
+    $wantLines = @((Get-HcIgnoreLines $want) | ForEach-Object { $_.Trim() })
+    if ($wantLines -contains '#include .stkeep' -and -not [System.IO.File]::Exists($k)) {
+        # the names the rules above the keep section ignore anyway stay out of the list
+        $rules = New-Object System.Collections.Generic.List[string]
+        foreach ($l in $wantLines) { if ($l.StartsWith($script:HcKeepMarker)) { break }; $rules.Add($l) }
+        $gb = $Shared
+        if ([System.IO.File]::Exists($g)) { $gb = [System.IO.File]::ReadAllBytes($g) }
+        foreach ($l in (Get-HcIgnoreLines $gb)) { $rules.Add($l) }
+        $names = Get-HcKeepCandidates -Folder $Folder -IgnoreLines $rules.ToArray()
+        Write-HcFileAtomic -Path $k -Bytes ($script:HcUtf8.GetBytes((Get-HcKeepText -Names $names)))
+        $res.kept = $names.Count
+        $res.changed = $true
+    }
     $migrate = @()
     if ([System.IO.File]::Exists($p)) {
         [byte[]]$cur = [System.IO.File]::ReadAllBytes($p)
         if (-not (Test-HcBytesEqual $cur $want)) {
             $curText = $script:HcUtf8.GetString($cur)
-            if ($curText -notmatch '//\s*Server Hub - MANDATORY') {
+            if ($curText -notmatch '//\s*(Server Hub|Home Cloud) - MANDATORY') {
                 $mand = @{}
                 foreach ($l in (Get-HcIgnoreLines $want)) { $mand[$l.Trim()] = $true }
                 foreach ($l in (Get-HcIgnoreLines $cur)) {
@@ -1510,7 +1681,7 @@ function Add-HcClaudeMd {
 
 function New-HcClientJson {
     param([string]$Name, $Pair, [string]$Hub, [string]$FilesRoot, [string]$AppsRoot, $Folders, [string]$SelfId,
-          [string]$Gui, [string]$AgentVersion, $Parked = $null)
+          [string]$Gui, [string]$AgentVersion, $Parked = $null, $Shortcuts = $null)
     $extra = [ordered]@{}
     foreach ($k in @($Folders.extra.Keys)) { $extra[$k] = $Folders.extra[$k] }
     $o = [ordered]@{
@@ -1536,6 +1707,8 @@ function New-HcClientJson {
         # money-8: what the join parked; the agent puts it back once the apps here run in client mode
         $o['parked'] = [ordered]@{ tasks = [string[]]@($Parked.tasks); startup = [string[]]@($Parked.startup) }
     }
+    # v2: false with -NoShortcuts: the agent then makes no Desktop / Start-menu shortcuts either
+    if ($null -ne $Shortcuts) { $o['shortcuts'] = [bool]$Shortcuts }
     return (ConvertTo-Json -InputObject $o -Depth 6)
 }
 
@@ -1563,6 +1736,53 @@ function Get-HcLnkTarget {
 function Write-HcUrlFile {
     param([string]$Path, [string]$Url)
     Write-HcFileAtomic -Path $Path -Bytes ([System.Text.Encoding]::ASCII.GetBytes("[InternetShortcut]`r`nURL=$Url`r`n"))
+}
+
+function Test-HcOwnUrlFile {
+    <# v2: true when a .url file is the dashboard link a Home Cloud join wrote (URL = this hub) #>
+    param([string]$Path, [string]$Url)
+    try {
+        foreach ($l in [System.IO.File]::ReadAllLines($Path)) {
+            if ($l -match '^\s*URL\s*=\s*(\S+)\s*$') { return ($Matches[1].TrimEnd('/') -ieq $Url.TrimEnd('/')) }
+        }
+    } catch { }
+    return $false
+}
+
+function Get-HcPreviousFilesRoot {
+    <# v2: the files folder a re-run keeps (client.json folders.files of this client folder, when it still exists) #>
+    param([string]$Dir)
+    $p = Join-Path $Dir 'client.json'
+    if (-not [System.IO.File]::Exists($p)) { return '' }
+    try {
+        $j = ConvertFrom-Json ([System.IO.File]::ReadAllText($p))
+        $f = ''
+        if ($j.folders -and $j.folders.files) { $f = [string]$j.folders.files }
+        if ($f -and [System.IO.Directory]::Exists($f)) { return (Get-HcFullPath $f) }
+    } catch { }
+    return ''
+}
+
+function Install-HcDesktopApp {
+    <# v2 (H14.6): agent.ps1 -InstallApp installs the Home Cloud app with the agent's own installer (the live 1.0.1
+       one: web/dl/app.json + web/dl/HomeCloud.zip, SHA-256 checked, %LOCALAPPDATA%\Programs\Home Cloud\app, the
+       "Home Cloud" shortcuts, opened once). Never fatal. Returns @{ result; version; error } with result
+       installed | updated | current | waits | no-offer | failed | error #>
+    param([string]$Dir)
+    $res = @{ result = 'failed'; version = ''; error = '' }
+    $ps = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $a = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -ClientHome "{1}" -InstallApp' -f (Join-Path $Dir 'agent.ps1'), $Dir
+    try {
+        Write-HcStep 'Installing the Home Cloud app...'
+        $r = Invoke-HcExe -Exe $ps -Arguments $a -TimeoutS 600 -WorkDir $Dir
+        $line = @(([string]$r.out) -split "`r?`n" | Where-Object { $_.Trim().StartsWith('{') }) | Select-Object -Last 1
+        if ($line) {
+            $j = ConvertFrom-Json $line
+            $res.result = [string]$j.result; $res.version = [string]$j.version; $res.error = [string]$j.error
+        } else { $res.error = ('no answer (exit {0}) {1}' -f $r.code, ([string]$r.err -replace '\s+', ' ')).Trim() }
+    } catch { $res.error = Get-HcShortError $_ }
+    Write-HcLog ('desktop app: {0} {1} {2}' -f $res.result, $res.version, $res.error)
+    return $res
 }
 
 function Get-HcAgentCommand {
@@ -1876,7 +2096,10 @@ function Invoke-HcJoin {
     $hc = Get-HcFullPath $hc
     $desktop = Get-HcDesktop
     $startup = Get-HcStartup
-    $filesRoot = Join-Path $env:USERPROFILE 'Cloud'
+    # v2 (H12.6): a new PC's files folder is %USERPROFILE%\Home Cloud; a re-run keeps the one this PC already uses
+    $filesRoot = Join-Path $env:USERPROFILE $script:HcFilesDirName
+    $prevFiles = Get-HcPreviousFilesRoot $hc
+    if ($prevFiles) { $filesRoot = $prevFiles }
     $wantFiles = ($script:HcRendered.WantFiles -eq '1')
     $wantApps = ($script:HcRendered.WantApps -eq '1')
     $typed = $AppsParam
@@ -2013,6 +2236,17 @@ function Invoke-HcJoin {
             if ($r.status -ne 200 -or $null -eq $r.bytes -or $r.bytes.Length -eq 0) { Write-HcFail ('could not download the ignore rules ({0}/{1}).' -f $k, $part); return 4 }
             $ign[$k + '/' + $part] = $r.bytes
         }
+        if ($k -ne 'single') {
+            # v2 (H12.2): the PC layout = the mandatory rules + the keep section (a hub without pc.txt: built in)
+            $r = Invoke-HcHttp -Url ($script:HcHubBase + ('ignore/{0}/pc.txt' -f $k)) -TimeoutMs 15000
+            if ($r.status -eq 200 -and $null -ne $r.bytes -and $r.bytes.Length -gt 0) { $ign[$k + '/pc'] = $r.bytes }
+            elseif ($r.status -eq 404) {
+                [byte[]]$lb = $ign[$k + '/local']
+                if ($lb.Length -gt 0 -and $lb[$lb.Length - 1] -ne 10) { $lb = $lb + [byte[]]@(10) }
+                $ign[$k + '/pc'] = [byte[]]($lb + (Get-HcBuiltinKeepSection $k))
+                Write-HcLog ('ignore/{0}/pc.txt: the hub has none; local.txt + the built-in keep section' -f $k)
+            } else { Write-HcFail ('could not download the ignore rules ({0}/pc).' -f $k); return 4 }
+        }
     }
     Write-HcStep ('Downloaded the Home Cloud agent {0}.' -f $agentVersion)
 
@@ -2074,7 +2308,16 @@ function Invoke-HcJoin {
     if ($folders.rt) { $plan += @{ id = 'rt'; path = $folders.rt; kind = 'single'; first = @() } }
     foreach ($k in $folders.extra.Keys) { $plan += @{ id = $k; path = $folders.extra[$k]; kind = 'single'; first = @() } }
     foreach ($p in $plan) {
-        $w = Write-HcFolderIgnores -Folder $p.path -Local $ign[$p.kind + '/local'] -Shared $ign[$p.kind + '/shared'] -FirstLines $p.first
+        $part = 'local'
+        if ($p.kind -ne 'single') { $part = 'pc' }          # v2: apps and files have the per-PC keep list
+        $w = Write-HcFolderIgnores -Folder $p.path -Local $ign[$p.kind + '/' + $part] -Shared $ign[$p.kind + '/shared'] -FirstLines $p.first
+        if ($w.kept -ge 0) {
+            if ($w.kept -gt 0) {
+                Write-HcStep ('{0}: the {1} item{2} already on this PC stay here (kept); the rest of the cloud is shown in the Home Cloud app and downloads when you open it.' -f $p.path, $w.kept, $(if ($w.kept -eq 1) { '' } else { 's' }))
+            } else {
+                Write-HcStep ('{0}: your cloud files are shown in the Home Cloud app and download when you open them (nothing is copied to this PC up front).' -f $p.path)
+            }
+        }
         if ($w.renamed) {
             Write-HcStep ('{0}: the old .stignore was kept as {1}.' -f $p.path, [System.IO.Path]::GetFileName($w.renamed))
             if (@($w.migrated).Count) {
@@ -2143,9 +2386,20 @@ function Invoke-HcJoin {
 
     # ---- 8. client.json, leave.ps1, shortcuts ----
     $hubUrl = $script:HcHubBase
-    $cj = New-HcClientJson -Name $name -Pair $pair -Hub $hubUrl -FilesRoot $folders.files -AppsRoot $folders.apps -Folders $folders -SelfId $selfId -Gui $gui -AgentVersion $agentVersion -Parked $parked
+    $cj = New-HcClientJson -Name $name -Pair $pair -Hub $hubUrl -FilesRoot $folders.files -AppsRoot $folders.apps -Folders $folders -SelfId $selfId -Gui $gui -AgentVersion $agentVersion -Parked $parked -Shortcuts (-not $NoShort)
     Write-HcText -Path (Join-Path $hc 'client.json') -Text $cj
     $agentCmd = Get-HcAgentCommand -Dir $hc -NoTray:$staging
+    # ---- 8a. the desktop app (H14.6): installed by the agent's own code (the same checks as its updates) ----
+    $app = Install-HcDesktopApp -Dir $hc
+    if ($app.result -eq 'installed' -or $app.result -eq 'updated' -or $app.result -eq 'current') {
+        Write-HcStep ('Installed the Home Cloud app {0} (Start menu and Desktop: "Home Cloud").' -f $app.version)
+    } elseif ($app.result -eq 'no-offer') {
+        Write-HcStep 'The server has no Home Cloud app to give out yet; it installs itself later.'
+    } elseif ($app.result -eq 'waits') {
+        Write-HcStep ('The Home Cloud app is open; version {0} is installed by itself after you close it.' -f $app.version)
+    } else {
+        Write-HcWarn ('The Home Cloud app could not be installed now ({0}); Home Cloud tries again by itself later.' -f $(if ($app.error) { $app.error } else { $app.result }))
+    }
     if (-not $NoAuto) {
         [void][System.IO.Directory]::CreateDirectory($startup)
         New-HcLnk -Path (Join-Path $startup 'Home Cloud.lnk') -Target $agentCmd.exe -Arguments $agentCmd.args -WorkDir $hc -WindowStyle 7 -Description 'Home Cloud agent'
@@ -2156,12 +2410,22 @@ function Invoke-HcJoin {
     if (-not $NoShort) {
         [void][System.IO.Directory]::CreateDirectory($desktop)
         $host0 = $srv.Split(':')[0]
-        Write-HcUrlFile -Path (Join-Path $desktop 'Home Cloud.url') -Url $hubUrl
-        if ($folders.files) { New-HcLnk -Path (Join-Path $desktop 'Cloud.lnk') -Target $folders.files -Description 'Home Cloud files' }
+        # v2 (H13): "Home Cloud" on the Desktop is the app (made by -InstallApp); the old browser link goes, so the
+        # Desktop has one "Home Cloud". Until the app is installed the link stays (the agent replaces it later).
+        $oldUrl = Join-Path $desktop 'Home Cloud.url'
+        $appLnk = Join-Path $desktop 'Home Cloud.lnk'
+        if ([System.IO.File]::Exists($appLnk)) {
+            if ([System.IO.File]::Exists($oldUrl) -and (Test-HcOwnUrlFile -Path $oldUrl -Url $hubUrl)) { [System.IO.File]::Delete($oldUrl) }
+        } else { Write-HcUrlFile -Path $oldUrl -Url $hubUrl }
+        if ($folders.files) {
+            New-HcLnk -Path (Join-Path $desktop 'Home Cloud Files.lnk') -Target $folders.files -Description 'Home Cloud - the files of your cloud on this PC'
+            $oldLnk = Join-Path $desktop 'Cloud.lnk'
+            if ([System.IO.File]::Exists($oldLnk) -and ((Get-HcLnkTarget $oldLnk).Trim() -ieq $folders.files)) { [System.IO.File]::Delete($oldLnk) }
+        }
         Write-HcUrlFile -Path (Join-Path $desktop 'Reverse Trading (server).url') -Url ('http://{0}/' -f $host0)
         Write-HcUrlFile -Path (Join-Path $desktop 'Trading View (server).url') -Url ('http://{0}:8771/' -f $host0)
         Write-HcUrlFile -Path (Join-Path $desktop 'Hankotrade (server).url') -Url ('http://{0}:8784/' -f $host0)
-        Write-HcStep 'Desktop shortcuts: Home Cloud, Cloud, Reverse Trading (server), Trading View (server), Hankotrade (server).'
+        Write-HcStep 'Desktop shortcuts: Home Cloud, Home Cloud Files, Reverse Trading (server), Trading View (server), Hankotrade (server).'
     }
 
     # ---- 9. start the agent (it starts Syncthing) ----
@@ -2270,6 +2534,9 @@ function Invoke-HcJoin {
     Write-HcSay ''
     Write-HcSay ('Home Cloud is set up on {0}. Its icon is a round coloured dot by the clock: green = all synced, blue = syncing (a blue ring fills as files upload), red = problem, amber = Home Cloud needs you. Dashboard: {1}' -f $name, $hubUrl) 'Green'
     Write-HcSay 'Windows usually hides new icons: click the ^ arrow next to the clock and drag the round Home Cloud icon onto the taskbar so it is always in view.'
+    if ($folders.files) {
+        Write-HcSay ('Your cloud files: open the Home Cloud app (Desktop or Start menu) or the folder {0}. Files you open come down by themselves; files you add there go up to the server in the background.' -f $folders.files)
+    }
     if ($left.Count -gt 0) {
         Write-HcSay ('Not finished: {0} still receive-only (first sync or review not done). Paste the join line again later to finish (create a new one on the dashboard if this one expired).' -f (($left | ForEach-Object { $review[$_].label }) -join ', ')) 'Yellow'
         return 7

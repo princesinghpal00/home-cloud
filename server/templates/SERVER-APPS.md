@@ -95,6 +95,26 @@ Claude Code: the rules below apply to every app you create or change in this fol
     or any `data\` folder. To ignore more files on every computer, add Syncthing patterns to `.stglobalignore` in the top
     of this folder. `.git`, `.venv`, `node_modules`, `__pycache__`, `*.log`, `*.tmp` and `*.lnk` never sync, so each PC
     keeps its own git history and environments.
+16. **A change never reloads the whole page.** When a running app changes, the owner must not see a reload or a flash,
+    and must not lose what they typed or where they scrolled: only the changed part of the page is swapped. Build a page
+    as a small shell plus features and use Home Cloud's `livepatch.js`: copy `http://asus:8790/web/lib/livepatch.js` into
+    the app's own folder (for example `web\lib\livepatch.js`; the gateway sends no CORS headers, so a page cannot load it
+    from the hub). The app serves `GET /api/ui/manifest`, `GET /api/ui/wait?since=<hash>` (answers as soon as the
+    manifest changes, else after at most 25 s) and each feature version at `/app/features/<name>/<hash>/index.js`, which
+    exports `meta`, `mount(el, api, prevState)`, `unmount()` and `handover()`. Mark inputs and scroll boxes with
+    `data-lp-key`. Never call `location.reload()` (or load the same page again) in app code; a changed page shell may
+    reload only while the page is hidden, after `lp.saveAll()`. Reverse Trading and Trading View Copy keep their own
+    `shell.js`, which follows the same rule. Details: section "Changing a page without reloading" below.
+17. **Claude inside an app uses Home Cloud's Claude.** Never call `claude -p` with no tools, a few lines of text and no
+    memory: Claude then cannot look at anything, forgets what was said and has to guess (that is why a Claude inside an
+    app can seem much worse than Claude Code). The app's server (not the page) sends the owner's message to
+    `http://127.0.0.1:8790/api/assistant/send` (POST, header `X-HUB: 1`, body with `session`, `text` and `app`, the
+    app's manifest `id`), keeps the returned `session` with that chat and sends it with every later message, and reads
+    the answer with `GET http://127.0.0.1:8790/api/assistant/poll?session=<id>&after=<seq>&wait=20`. Claude then works
+    as it does in a terminal: it reads the app's files and status and remembers the whole conversation. An app that
+    must get a fixed answer format may run Claude Code itself, but only the same way: read tools, the app folder and a
+    `CLAUDE.md`, the context as files it can open, `--resume` with the same session for the whole chat, effort high, the
+    answer from the last `result` message, checked. Details: section "Claude inside an app" below.
 <!-- rules:end -->
 
 ## The manifest `server-app.json`
@@ -176,6 +196,108 @@ if __name__ == "__main__":
     ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
 ```
 `server-app.json`: `{"schema": 1, "id": "hello", "name": "Hello", "run": ["{python}", "server.py", "--port", "{port}"], "port": "auto", "health": "/", "headers": ["X-HELLO"], "requirements": null, "test": null, "deploy": "auto", "restart": "kill", "trades": false, "protected": false}`
+
+## Changing a page without reloading
+The owner keeps an app open while Claude changes it. With `livepatch.js` (rule 16) the page swaps a changed feature in
+place: the new version is loaded next to the old one, gets the old one's `handover()` (and the `data-lp-key` fields
+and scroll positions), and replaces it in one frame. A new version that fails to load or mount is not put in place: the
+old one keeps running and `onProblem` reports it. When a deploy restarts the app, the page keeps running and picks up
+the new manifest as soon as the app answers again.
+
+What the app's server provides:
+- `GET /api/ui/manifest`: `{"hash": "<all>", "shell": "<shell hash>", "features": {"<name>": {"hash": "<hash>", "title": "Forecast", "order": 10}}}`.
+  Each feature's `hash` is a hash of its files, so it changes only when that feature changes; `shell` is the hash of
+  the page shell (the HTML, `livepatch.js` and the shared CSS).
+- `GET /api/ui/wait?since=<hash>`: the same manifest, as soon as its `hash` differs from `since`, or after at most 25 s.
+- `GET /app/features/<name>/<hash>/index.js` (and `style.css` next to it): that feature's files.
+
+The page shell (`web\index.html` loads it as `<script type="module">`):
+```js
+import {LivePatch} from './lib/livepatch.js';
+const lp = new LivePatch({
+  stage: document.getElementById('stage'),
+  createApi: (name) => ({post: (url, body) => fetch(url, {method: 'POST', headers: {'X-WB': '1'}, body: JSON.stringify(body)})}),
+  onNav: (list) => drawMenu(list),
+  onProblem: (p) => console.warn('not updated:', p.feature, p.stage)});
+await lp.start();
+lp.activate('forecast');
+```
+A feature (`web\features\forecast\index.js`):
+```js
+export const meta = {title: 'Forecast', order: 10};
+let out = null;
+export function mount(el, api, prevState) {
+  el.innerHTML = '<input data-lp-key="city" placeholder="City"><button>Show</button><div class="out"></div>';
+  out = el.querySelector('.out');
+  out.textContent = (prevState && prevState.text) || '';
+  el.querySelector('button').onclick = async () => {
+    const r = await api.post('/api/forecast', {city: el.querySelector('input').value});
+    out.textContent = (await r.json()).text;
+  };
+}
+export function unmount() { out = null; }
+export function handover() { return {text: out ? out.textContent : ''}; }
+```
+The city typed in the box (`data-lp-key="city"`) and the text shown (`handover()`) stay when a new version of the
+feature replaces this one.
+
+## Claude inside an app
+Why a Claude inside an app can act badly while Claude Code in a terminal understands everything: it is the same model,
+but it is given much less.
+- **No tools.** Claude Code opens files, searches and checks before it answers. Run with no tools, Claude can only
+  guess from the few lines it was sent.
+- **No memory.** Each message started a new Claude that saw only the last few messages, cut short. Claude Code keeps
+  the whole conversation.
+- **Too little context.** A large block of data cut at a fixed length, with no way to look at the rest.
+- **One shot in a strict format.** It had to answer at once in a fixed shape, with no time to look or plan, and was
+  never told when its answer could not be used.
+- **No notes about the app.** No `CLAUDE.md`, low effort.
+
+The fix is to give it the same things: Home Cloud's Claude (rule 17) has its tools, the app's folders and status, the
+owner's rules in its `CLAUDE.md`, and one session per chat that remembers everything. The conversation also appears in
+the Claude section of the Home Cloud app.
+
+From the app's server (Python standard library):
+```python
+import json
+import urllib.parse
+import urllib.request
+
+HUB = "http://127.0.0.1:8790"          # Home Cloud on the same PC (asus); a page cannot reach it, its server can
+
+
+def hub(method, path, body=None):
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(HUB + path, data=data, method=method,
+                                 headers={"X-HUB": "1", "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def ask_claude(text, session=None, app_id=None):
+    """Sends one message. Returns (session, turn): keep the session with the chat and send it with the next message."""
+    r = hub("POST", "/api/assistant/send", {"session": session, "text": text, "app": app_id})
+    return r["session"], r["turn"]
+
+
+def read_answer(session, turn, after=0):
+    """Waits up to 20 s for news. Returns (events, last seq seen, finished, final text)."""
+    q = urllib.parse.urlencode({"session": session, "after": after, "wait": 20})
+    r = hub("GET", "/api/assistant/poll?" + q)
+    events = r["events"]
+    last = events[-1]["seq"] if events else after
+    final = "".join(e.get("text", "") for e in events if e["type"] == "result" and e.get("turn") == turn)
+    finished = any(e["type"] == "turn_end" and e.get("turn") == turn for e in events)
+    return events, last, finished, final
+```
+- The page asks its own server for news (each request at most 25 s: the gateway gives up after 120 s and an answer can
+  take minutes), and its server calls `read_answer` with the last `seq` it has seen.
+- Events: `text` (the answer as it is being written), `tool` (one line on what Claude is doing, for example reading a
+  file), `result` (the final answer in `text`), `error`, and `turn_end` with `state` `done`, `stopped`, `timeout` or
+  `error`. A `turn_end` with `asks` true means Claude asked the owner a question.
+- Stop an answer: POST `/api/assistant/stop` with `{"session": "<id>"}`. Keep the session ids in the app's `data/`.
+- Claude never trades, never reads secrets and asks before restarting a live trading app: those rules are in its
+  `CLAUDE.md`. Do not put secrets or account data into the text you send.
 
 ## Where to look when something is wrong
 - `_server\STATUS.md` (plain text, newest first) and `_server\apps\<id>.json`.

@@ -1,0 +1,91 @@
+// Server Hub - MANDATORY rules for this Apps folder. LOCAL to this computer, never synced; rewritten by the hub/join script/agent.
+// Shared extra rules go in .stglobalignore (included below). First match wins.
+// 0 never synced: this computer's keep list and Obsidian's per-machine files (window layout, cache), any depth
+/.stkeep
+(?d).obsidian/workspace*.json
+(?d).obsidian/cache
+// 1 runtime state (tokens, account state, logs, crash reports) - any depth, no (?d): a remote delete never removes it
+data
+/.runtime
+/logs
+// 2 secrets by name, any depth. ".env.<anything>" is ignored EXCEPT .env.example and .env.sample (templates without
+// secrets: they do sync). Spelled out without a "!" line on purpose: a "!" line would also pull those two files (and
+// create their folders) out of entries that a computer keeps in the cloud only.
+.env
+.env.
+.env.[!es]*
+.env.e
+.env.e[!x]*
+.env.ex
+.env.ex[!a]*
+.env.exa
+.env.exa[!m]*
+.env.exam
+.env.exam[!p]*
+.env.examp
+.env.examp[!l]*
+.env.exampl
+.env.exampl[!e]*
+.env.example?*
+.env.s
+.env.s[!a]*
+.env.sa
+.env.sa[!m]*
+.env.sam
+.env.sam[!p]*
+.env.samp
+.env.samp[!l]*
+.env.sampl
+.env.sampl[!e]*
+.env.sample?*
+*.pem
+*.key
+*.pfx
+*.p12
+*.kdbx
+id_rsa*
+id_ed25519*
+secrets
+secrets.json
+credentials.json
+token.json
+tokens.json
+hanko.json
+// 3 version control (no (?d): a remote delete never removes a repo) and per-machine tool state
+.git
+.hg
+.svn
+/.claude/settings.local.json
+**/.claude/settings.local.json
+/.claude/worktrees
+**/.claude/worktrees
+// 4 environments and caches (rebuilt per machine)
+(?d).venv
+(?d).venv-*
+(?d)venv
+(?d)node_modules
+(?d)__pycache__
+(?d)*.pyc
+(?d)*.pyo
+(?d).pytest_cache
+(?d).mypy_cache
+(?d).ruff_cache
+(?d).tox
+(?d).coverage
+(?d)htmlcov
+// 5 temporary, partial and machine-specific
+(?d)*.log
+(?d)*.tmp
+(?d)*.temp
+(?d)*.swp
+(?d)*.hubtmp
+(?d)*.hubpart
+(?d)*.ramwatch.tmp
+(?d)*.crdownload
+(?d)*.part
+(?d)~$*
+(?d)*.lnk
+(?d)Thumbs.db
+(?d)desktop.ini
+(?d).DS_Store
+#include .stglobalignore

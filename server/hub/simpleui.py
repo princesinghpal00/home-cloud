@@ -14,6 +14,8 @@ Routes (all work through the gateway, so every PC on the tailnet can use them):
   POST /api/simple/settings     {"app": "reverse-trading", "live_token"?, "live_account"?, "practice_token"?,
                                 "practice_account"?, "clear_live_token"?, "clear_practice_token"?}
   GET  /api/simple/accounts     ?app=reverse-trading&env=live|practice: the OANDA accounts for the saved token
+  POST /api/agent/rtbook        a joined PC's agent (action "send-rt-book") sends its Reverse Trading book; it is only
+                                STORED in state\\rt-book\\<device>\\<stamp>\\ (store_rt_book), never applied
 
 Reverse Trading's own /api/settings applies a change at once (no restart). Nothing here places, closes or changes a
 trade.
@@ -209,8 +211,9 @@ class SimpleUI:
             raise HttpError(400, "env must be live or practice")
         r = self._rt("GET", f"/api/oanda/accounts?env={env}", timeout=30)
         accs = []
-        for a in (r.get("accounts") or []):
-            if isinstance(a, dict) and ACCOUNT_RE.match(str(a.get("id") or "")):
+        for a in (r.get("accounts") or []) if isinstance(r, dict) else []:
+            # integration 2026-12-10: an entry without an id made this route fail (KeyError -> 404); skip it
+            if isinstance(a, dict) and a.get("id") and ACCOUNT_RE.match(str(a.get("id"))):
                 accs.append({"id": str(a["id"]), "alias": str(a.get("alias") or "")[:80],
                              "currency": str(a.get("currency") or "")[:8]})
         return {"ok": True, "accounts": accs}
@@ -252,6 +255,83 @@ def start(ctx):
     def accounts(req):
         q = {k: (v if isinstance(v, str) else (v[0] if v else "")) for k, v in (req.get("query") or {}).items()}
         return 200, s.accounts(q)
+
+    # 2026-12-10: a joined PC's agent (1.0.2, action "send-rt-book") uploads its Reverse Trading book here. Stored
+    # only (state\rt-book\<device>\<stamp>\), never applied: moving it into the live app is a separate, owner-approved step.
+    @web.route("POST", "/api/agent/rtbook", max_body=5 * 1024 * 1024)
+    def rtbook(req):
+        return 200, store_rt_book(ctx, json_body(req))
+
+
+RT_DEV_RE = re.compile(r"^[A-Z0-9]{7}(-[A-Z0-9]{7}){7}$")
+RT_FILE_RE = re.compile(r"^[A-Za-z0-9._ \-]{1,80}(/[A-Za-z0-9._ \-]{1,80}){0,2}$")
+RT_SECRET_RE = re.compile(r"(?i)(^|/)config\.json$|token|secret|password|passwd|apikey|api-key|api_key|credential|"
+                          r"\.log$|\.env$|\.pem$|\.key$|\.pfx$")
+RT_RESERVED_RE = re.compile(r"(?i)^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)")
+RT_MAX_FILES = 400
+
+
+def _rt_name_ok(rel: str) -> bool:
+    """A relative name the book may hold: 1-3 plain segments, no '..', no Windows device names, nothing that
+    looks like a secret (config.json, tokens, keys, passwords, logs)."""
+    if not RT_FILE_RE.match(rel) or RT_SECRET_RE.search(rel):
+        return False
+    for seg in rel.split("/"):
+        if seg in (".", "..") or ".." in seg or seg.endswith((".", " ")) or seg.startswith(" ") \
+                or RT_RESERVED_RE.match(seg):
+            return False
+    return True
+
+
+def store_rt_book(ctx, body: dict) -> dict:
+    """POST /api/agent/rtbook (agent 1.0.2+, action "send-rt-book"): a joined PC sends its Reverse Trading book
+    ({"device_id", "files": {rel: base64}, "folder", "found", "running", "agent_version", "account_json_time"}).
+    STORED ONLY, in state\\rt-book\\<device 7>\\<stamp>\\ - never applied to the live app (that is a separate,
+    owner-approved step). Every name and every file is checked BEFORE anything is written, so a refused book leaves
+    nothing behind. 403 unknown device; 400 bad or secret-looking name, bad base64, nothing to store."""
+    import base64
+    import binascii
+    dev = str(body.get("device_id") or "").strip().upper()
+    ag = getattr(ctx, "agents", None)
+    if ag is None or not RT_DEV_RE.match(dev) or dev not in ag.devices():
+        raise HttpError(403, "unknown device")
+    files = body.get("files")
+    if not isinstance(files, dict) or not files or len(files) > RT_MAX_FILES:
+        raise HttpError(400, "files missing")
+    clean, seen = [], set()
+    for rel, b64 in files.items():
+        rel = str(rel).replace("\\", "/")
+        if not _rt_name_ok(rel):
+            raise HttpError(400, f"file name not allowed: {rel[:80]}")
+        if rel.lower() in seen:
+            raise HttpError(400, f"file name given twice: {rel[:80]}")
+        seen.add(rel.lower())
+        if not isinstance(b64, str):
+            raise HttpError(400, f"file {rel[:80]} is not base64 text")
+        try:
+            data = base64.b64decode(b64, validate=True)
+        except (binascii.Error, ValueError):
+            raise HttpError(400, f"file {rel[:80]} is not valid base64") from None
+        clean.append((rel, data))
+    base = os.path.join(str(ctx.paths.state), "rt-book", dev[:7])
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    root, k = os.path.join(base, stamp), 1
+    while os.path.exists(root):                     # two books in the same second never mix
+        k += 1
+        root = os.path.join(base, f"{stamp}-{k}")
+    os.makedirs(root)
+    for rel, data in clean:
+        dst = os.path.join(root, *rel.split("/"))
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        with open(dst, "xb") as f:                  # never overwrite
+            f.write(data)
+    meta = {k2: body.get(k2) for k2 in ("folder", "running", "found", "agent_version", "account_json_time")
+            if k2 in body}
+    with open(os.path.join(root, "_from.json"), "w", encoding="utf-8") as f:
+        f.write(json.dumps(dict(meta, device_id=dev, files=len(clean), at=time.time()), indent=1))
+    ctx.log.info("simple ui: stored a Reverse Trading book from %s (%d files) in %s; not applied", dev[:7],
+                 len(clean), root)
+    return {"ok": True, "stored": len(clean), "dir": root}
 
 
 def stop(ctx):

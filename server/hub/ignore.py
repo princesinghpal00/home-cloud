@@ -8,6 +8,13 @@ Glob syntax: "*" (no "/"), "**" (anything), "?", "[...]"/"[!...]", "{a,b}". On W
 
 The hub's walker (Matcher.walk) is stricter than Syncthing: it NEVER descends into an ignored directory or a reparse
 point (junction/symlink), so it never opens data\\config.json even if a "!" rule could match inside.
+
+Home Cloud v2 (H12.2 cloud drive, proven with the real Syncthing v2.1.7 binary in tests\\u12_st_keep_real.py and
+written up in KEEP-MECHANICS.md): each template has a SERVER part and, for "apps" and "files", a PC keep section after
+the KEEP_MARKER line:
+    <mandatory rules> / #include .stglobalignore / <always-kept "!/" lines> / #include .stkeep / "/*"
+read_template(kind, "server") (== "local", the v1 name) is the part above the marker; read_template(kind, "pc") is the
+whole file. .stkeep holds one "!/<escaped name>" line per top-level entry the PC keeps (keep_line / parse_keep).
 """
 from __future__ import annotations
 
@@ -19,10 +26,20 @@ from pathlib import Path
 
 WINDOWS = os.name == "nt"
 TEMPLATES = Path(__file__).resolve().parent.parent / "templates"
-TEMPLATE_FILES = {("apps", "local"): "stignore-apps.txt", ("single", "local"): "stignore-single.txt",
-                  ("files", "local"): "stignore-files.txt", ("apps", "shared"): "stglobalignore.txt",
-                  ("single", "shared"): "stglobalignore.txt", ("files", "shared"): "stglobalignore.txt"}
+TEMPLATE_FILES = {"apps": "stignore-apps.txt", "single": "stignore-single.txt", "files": "stignore-files.txt"}
+SHARED_TEMPLATE = "stglobalignore.txt"
+PARTS = ("local", "server", "pc", "shared")       # "local" = "server" (the v1 name, kept for old join scripts)
+KEEP_MARKER = "// ==== Home Cloud keep section"
+KEEP_FILE = ".stkeep"
 INTERNAL_ROOT = (".stfolder", ".stignore", ".stversions")
+# Syncthing/Home Cloud marker files at a folder's top level: never a "keep" candidate, never listed by the cloud API.
+MARKERS = (".stfolder", ".stignore", ".stkeep", ".stglobalignore", ".stversions")
+# The escape character Syncthing uses in ignore patterns on Windows (verified: tests\\u12_st_keep_real.py).
+ESCAPE = "|" if WINDOWS else "\\"
+# Characters escaped in a keep line. On Windows only [ ] { } and ! can occur in a file name (and "," is escaped too so
+# a name never reads as part of a {a,b} group); escaping a character that needs none is harmless for Syncthing.
+_ESCAPE_CHARS = set("[]{}*?!,") | {ESCAPE}
+KEEP_NAME_MAX = 255
 
 
 class IgnoreError(Exception):
@@ -287,25 +304,235 @@ class Matcher:
 
 
 def read_template(kind: str, part: str) -> bytes:
-    """The exact bytes of a template: kind apps|single|files, part local|shared."""
-    name = TEMPLATE_FILES.get((kind, part))
-    if name is None:
+    """The exact bytes of a template: kind apps|single|files; part
+    "server" (== "local", the v1 name): the mandatory rules, ending with "#include .stglobalignore" (the server's
+                .stignore, and every v1 PC's);
+    "pc":       the whole file: the server part plus the keep section (always-kept lines, "#include .stkeep", "/*")
+                for "apps" and "files"; "single" folders (one whole app) have no keep section, so pc == server;
+    "shared":   the synced .stglobalignore."""
+    name = TEMPLATE_FILES.get(kind)
+    if name is None or part not in PARTS:
         raise KeyError(f"no ignore template for {kind}/{part}")
-    return (TEMPLATES / name).read_bytes()
+    if part == "shared":
+        return (TEMPLATES / SHARED_TEMPLATE).read_bytes()
+    data = (TEMPLATES / name).read_bytes()
+    if part == "pc":
+        return data
+    i = data.find(b"\n" + KEEP_MARKER.encode("ascii"))
+    return data if i < 0 else data[:i + 1]
 
 
-def write_folder_ignores(folder, kind: str, first_lines=(), write_bytes=None) -> dict:
+def has_keep_section(kind: str) -> bool:
+    return read_template(kind, "pc") != read_template(kind, "server")
+
+
+# linked cloud folders with a per-PC keep list and their template kind (H12.1/H12.2)
+FOLDER_KINDS = {"apps": "apps", "files": "files"}
+
+
+def always_kept(kind: str) -> list:
+    """Top-level names every PC keeps whatever its .stkeep says: the "!/<name>" lines of the template's keep section
+    before "#include .stkeep" (apps: .stglobalignore, SERVER-APPS.md, CLAUDE.md; files: .stglobalignore, .server)."""
+    pc = read_template(kind, "pc").decode("utf-8").splitlines()
+    out, inside = [], False
+    for line in pc:
+        s = line.strip()
+        if s.startswith(KEEP_MARKER):
+            inside = True
+            continue
+        if not inside:
+            continue
+        if s.startswith("#include"):
+            break
+        if s.startswith("!/") and len(s) > 2:
+            out.append(unescape_name(s[2:]))
+    return out
+
+
+def mandatory_text(kind: str) -> str:
+    """The template's mandatory rules only (no #include, no keep section): what the cloud API applies even when a
+    folder's own .stignore is missing or broken."""
+    lines = read_template(kind, "server").decode("utf-8").splitlines()
+    return "\n".join(x for x in lines if not x.strip().startswith("#include")) + "\n"
+
+
+def mandatory_matcher(kind: str) -> "Matcher":
+    return Matcher.from_text(mandatory_text(kind))
+
+
+# ---- the keep list (.stkeep) -----------------------------------------------------------------------------------------
+
+def valid_keep_name(name) -> bool:
+    """A top-level entry name that may appear in a keep list: one path segment, no control characters, not a marker,
+    not "." / "..", no "/" or "\\", at most 255 characters, not only whitespace and not ending in a plain space
+    (Windows and Syncthing refuse such names). Review 2026-12-10: a name that starts with a space or ends with another
+    space-like character (a no-break space) IS valid: escape_name writes those characters as a one-character class
+    ("[ ]"), so Syncthing's trimming of the line cannot change the name (v1 synced such names; they must not stop)."""
+    if not isinstance(name, str) or not name or len(name) > KEEP_NAME_MAX:
+        return False
+    if name in (".", "..") or name.endswith(" ") or not name.strip():
+        return False
+    if any(ord(c) < 32 or c in "/\\" for c in name):
+        return False
+    if name.lower() in MARKERS:
+        return False
+    if WINDOWS and any(c in '<>:"|?*' for c in name):
+        return False
+    return True
+
+
+def escape_name(name: str) -> str:
+    """A file name as a literal Syncthing pattern (escape character "|" on Windows): "Photos [2024]" ->
+    "Photos |[2024|]". Whitespace at the start or the end becomes a one-character class (" x" -> "[ ]x", "x" + NBSP
+    -> "x[NBSP]"): Syncthing trims every ignore line, which would otherwise change the name."""
+    n = len(name)
+    lead = 0
+    while lead < n and name[lead].isspace():
+        lead += 1
+    tail = n
+    while tail > lead and name[tail - 1].isspace():
+        tail -= 1
+    out = []
+    for i, c in enumerate(name):
+        if i < lead or i >= tail:
+            out.append(f"[{c}]")
+        else:
+            out.append((ESCAPE + c) if c in _ESCAPE_CHARS else c)
+    return "".join(out)
+
+
+def unescape_name(text: str) -> str:
+    out, i = [], 0
+    while i < len(text):
+        c = text[i]
+        if c == ESCAPE and i + 1 < len(text):
+            out.append(text[i + 1])
+            i += 2
+            continue
+        if c == "[" and i + 2 < len(text) and text[i + 2] == "]" and text[i + 1].isspace():
+            out.append(text[i + 1])                  # "[ ]": a space-like character written as a class
+            i += 3
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def keep_line(name: str) -> str:
+    """The .stkeep line that keeps top-level entry `name` on a PC: "!/" + escaped name."""
+    if not valid_keep_name(name):
+        raise ValueError(f"not a valid top-level name for a keep list: {name!r}")
+    return "!/" + escape_name(name)
+
+
+def parse_keep(text: str) -> tuple:
+    """(names, other_lines) from the text of a .stkeep file. Names keep their order and are de-duplicated
+    case-insensitively (Windows); lines that are not "!/<name>" (comments, blank lines, anything else) are returned in
+    `other_lines` so a rewrite can keep them."""
+    names, other, seen = [], [], set()
+    for raw in str(text or "").splitlines():
+        line = raw.strip()
+        if line.startswith("!/") and len(line) > 2:
+            name = unescape_name(line[2:])
+            if valid_keep_name(name):
+                key = name.lower() if WINDOWS else name
+                if key not in seen:
+                    seen.add(key)
+                    names.append(name)
+                continue
+        if line:
+            other.append(line)
+    return names, other
+
+
+def render_keep(names, other_lines=()) -> bytes:
+    """The bytes of a .stkeep file (UTF-8, no BOM, LF): a header comment, other_lines kept, then one line per name."""
+    out = ["// Home Cloud keep list of this computer: what it keeps (downloads and uploads) at the top level of this",
+           "// folder. Written by the Home Cloud agent; never synced. Everything not listed stays in the cloud only."]
+    out += [x for x in other_lines if not x.startswith("// Home Cloud keep list") and
+            not x.startswith("// folder. Written by the Home Cloud agent")]
+    seen = set()
+    for n in names:
+        key = n.lower() if WINDOWS else n
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(keep_line(n))
+    return ("\n".join(out) + "\n").encode("utf-8")
+
+
+def read_keep(folder) -> list | None:
+    """The names kept in <folder>\\.stkeep, or None when the file does not exist."""
+    p = Path(folder) / KEEP_FILE
+    try:
+        data = p.read_bytes()
+    except FileNotFoundError:
+        return None
+    return parse_keep(data.decode("utf-8-sig", "replace"))[0]
+
+
+def write_keep(folder, names, write_bytes=None) -> bool:
+    """Rewrite <folder>\\.stkeep with `names` (other lines kept). Returns True when the bytes changed."""
+    from .state import write_bytes_atomic
+    w = write_bytes or write_bytes_atomic
+    p = Path(folder) / KEEP_FILE
+    try:
+        cur = p.read_bytes()
+        other = parse_keep(cur.decode("utf-8-sig", "replace"))[1]
+    except FileNotFoundError:
+        cur, other = None, []
+    data = render_keep(list(names), other)
+    if data == cur:
+        return False
+    w(p, data)
+    return True
+
+
+def keep_candidates(folder, kind: str) -> list:
+    """Top-level entries of a PC folder that belong in its keep list when it is first migrated (H12.2) or auto-kept
+    (H12.3): every entry except the markers, Syncthing temp files and names the mandatory rules ignore. Sorted."""
+    m = mandatory_matcher(kind)
+    out = []
+    try:
+        with os.scandir(folder) as it:
+            names = [e.name for e in it]
+    except OSError:
+        return []
+    for n in sorted(names, key=str.lower):
+        if not valid_keep_name(n) or Matcher.is_internal(n):
+            continue
+        if m.match(n).ignored:
+            continue
+        out.append(n)
+    return out
+
+
+def write_folder_ignores(folder, kind: str, first_lines=(), write_bytes=None, variant: str = "server") -> dict:
     """Pre-create a folder's ignore files (spec 3.3): .stignore is always rewritten from the template (plus optional
     first lines, e.g. "/Reverse Trading"); .stglobalignore is written only when missing (it is synced and may hold the
-    owner's extras). Returns {"stignore": changed?, "stglobalignore": created?}."""
+    owner's extras). variant "server" (default; the hub's own folders) or "pc" (keep section, H12.2): for "pc" a
+    missing .stkeep is created FIRST with every top-level entry present now (the migration rule: nothing that is on
+    the PC changes), because Syncthing stops a folder whose #include file is missing.
+    Returns {"stignore": changed?, "stglobalignore": created?} (+ "stkeep": created? for variant "pc")."""
     from .state import write_bytes_atomic
+    if variant not in ("server", "pc"):
+        raise ValueError(f"unknown ignore variant {variant!r}")
     w = write_bytes or write_bytes_atomic
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
-    local = read_template(kind, "local")
+    local = read_template(kind, variant)
     if first_lines:
         local = "".join(f"{x}\n" for x in first_lines).encode("utf-8") + local
     out = {"stignore": False, "stglobalignore": False}
+    if variant == "pc":
+        out["stkeep"] = False
+    g = folder / ".stglobalignore"
+    if not g.exists():
+        w(g, read_template(kind, "shared"))
+        out["stglobalignore"] = True
+    if variant == "pc" and has_keep_section(kind) and not (folder / KEEP_FILE).exists():
+        w(folder / KEEP_FILE, render_keep(keep_candidates(folder, kind)))
+        out["stkeep"] = True
     p = folder / ".stignore"
     try:
         cur = p.read_bytes()
@@ -314,8 +541,4 @@ def write_folder_ignores(folder, kind: str, first_lines=(), write_bytes=None) ->
     if cur != local:
         w(p, local)
         out["stignore"] = True
-    g = folder / ".stglobalignore"
-    if not g.exists():
-        w(g, read_template(kind, "shared"))
-        out["stglobalignore"] = True
     return out

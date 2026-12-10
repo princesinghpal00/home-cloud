@@ -23,15 +23,120 @@ from . import config as _config
 from . import log as _hublog
 from . import state
 from .ignore import write_folder_ignores
-from .st import STAuthError, STError, apply_options_xml, new_apikey, new_password, versioning_simple
+from .st import STAuthError, STError, apply_options_xml, new_apikey, new_password, versioning_trashcan
 from .web import pid_listening
 
 _log = logging.getLogger("hub.stproc")
 NO_WINDOW = 0x08000000
 BACKOFF = (15, 30, 60, 120, 300)
 UNRESPONSIVE_S = 90          # our syncthing.exe holds the GUI port but REST does not answer -> kill and restart
-# (folder id, label, ctx.paths attribute, ignore template kind, versions kept) - spec 3.2 asus side
+# (folder id, label, ctx.paths attribute, ignore template kind, versions kept) - spec 3.2 asus side. The "versions kept"
+# number belonged to v1's simple versioner; v2 (addendum v2 H12.5) uses the trashcan versioner for both folders.
 BASE_FOLDERS = (("apps", "Apps", "apps_ws", "apps", 10), ("files", "Files", "files_ws", "files", 5))
+# H12.5: the server's "apps" and "files" folders keep a PC's delete/overwrite in <root>\.stversions for 30 days
+SERVER_VERSIONS_DAYS = 30
+VERSIONING_JOURNAL = "stproc-versioning.json"      # state\ file: folders this hub paused for the versioner switch
+# Syncthing's simple/staggered versioner tag: "<stem>~YYYYMMDD-HHMMSS<ext>" (local time; ext = the last extension)
+SIMPLE_TAG_RE = re.compile(r"^(?P<stem>.*)~(?P<tag>\d{8}-\d{6})(?P<ext>\.[^.]*)?$", re.DOTALL)
+
+
+def server_versioning(old: dict | None = None) -> dict:
+    """The H12.5 versioning of the server's apps/files folders (trashcan, cleanoutDays 30). fsPath/fsType of an
+    existing config are kept (a versions folder the owner moved stays where it is)."""
+    v = versioning_trashcan(SERVER_VERSIONS_DAYS)
+    old = old if isinstance(old, dict) else {}
+    v["fsPath"] = str(old.get("fsPath") or "")
+    v["fsType"] = str(old.get("fsType") or "basic")
+    return v
+
+
+def versioning_is_server(v) -> bool:
+    if not isinstance(v, dict) or v.get("type") != "trashcan":
+        return False
+    try:
+        return int(str((v.get("params") or {}).get("cleanoutDays") or "0")) == SERVER_VERSIONS_DAYS
+    except ValueError:
+        return False
+
+
+def untag_version_name(name: str) -> tuple:
+    """(original name, tag time as epoch seconds or None) of a file in .stversions. Simple/staggered versions carry
+    "~YYYYMMDD-HHMMSS" before the extension; trashcan versions keep the plain name (time = the file's mtime)."""
+    m = SIMPLE_TAG_RE.match(name)
+    if not m:
+        return name, None
+    try:
+        t = time.mktime(time.strptime(m.group("tag"), "%Y%m%d-%H%M%S"))
+    except (ValueError, OverflowError):
+        return name, None
+    return m.group("stem") + (m.group("ext") or ""), t
+
+
+def versions_dir(folder_cfg: dict) -> Path | None:
+    """A folder's versions directory: versioning.fsPath (absolute, or relative to the folder) or <path>\\.stversions."""
+    path = str((folder_cfg or {}).get("path") or "")
+    if not path:
+        return None
+    fs_path = str(((folder_cfg or {}).get("versioning") or {}).get("fsPath") or "")
+    if fs_path:
+        p = Path(fs_path)
+        return p if p.is_absolute() else Path(path) / p
+    return Path(path) / ".stversions"
+
+
+def fix_version_mtimes(vdir) -> int:
+    """Before a folder switches from the simple to the trashcan versioner: trashcan's cleaner deletes by MTIME (proven
+    with v2.1.7, tests\\u12_st_versions_real.py), but the simple versioner keeps each file's ORIGINAL mtime, so a
+    version made today of a file last edited 3 months ago would be purged at the first clean (the cleaner runs every
+    versioning.cleanupIntervalS, the first time one interval after the folder starts). Each tagged file's mtime is
+    raised to its tag time (never lowered). Returns how many changed. Never follows a junction or symbolic link."""
+    vdir = Path(vdir)
+    if not vdir.is_dir():
+        return 0
+    changed = 0
+    stack = [str(vdir)]
+    while stack:
+        d = stack.pop()
+        try:
+            with os.scandir(d) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for e in entries:
+            try:
+                st = e.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if getattr(st, "st_file_attributes", 0) & 0x400:        # reparse point: never followed or touched
+                continue
+            if e.is_dir(follow_symlinks=False):
+                stack.append(e.path)
+                continue
+            _orig, tag_t = untag_version_name(e.name)
+            if tag_t is None or st.st_mtime >= tag_t - 1:
+                continue
+            try:
+                os.utime(e.path, (tag_t, tag_t))
+                changed += 1
+            except OSError as ex:
+                _log.warning("could not set the time of the old version %s: %s", e.path, ex)
+    return changed
+
+
+def _add_paused(d: dict, fid: str) -> dict:
+    d = d if isinstance(d, dict) else {}
+    ids = [x for x in (d.get("paused_by_hub") or []) if isinstance(x, str)]
+    if fid not in ids:
+        ids.append(fid)
+    d["paused_by_hub"] = ids
+    d["at"] = time.time()
+    return d
+
+
+def _drop_paused(d: dict, fid: str) -> dict:
+    d = d if isinstance(d, dict) else {}
+    d["paused_by_hub"] = [x for x in (d.get("paused_by_hub") or []) if isinstance(x, str) and x != fid]
+    return d
 
 
 # ---- process helpers --------------------------------------------------------------------------------------------
@@ -318,6 +423,10 @@ class Keeper:
                 added = self.ensure_base_folders()
                 if added:
                     _log.info("Syncthing folders added: %s", ", ".join(added))
+                switched = self.ensure_server_versioning()
+                if switched:
+                    _log.info("Syncthing folders now keep deleted/overwritten files for %d days (trashcan): %s",
+                              SERVER_VERSIONS_DAYS, ", ".join(switched))
                 self._options_checked = True
             except STError as e:
                 _log.warning("could not check Syncthing options/folders: %s", e)
@@ -328,18 +437,84 @@ class Keeper:
 
     def ensure_base_folders(self) -> list:
         """The asus folders "apps" and "files" (spec 3.2): created with their ignore files (spec 3.3: they must exist
-        before the folder is added) when missing. Devices are shared later by pairing (U7). Returns ids added."""
+        before the folder is added) when missing, with the trashcan versioner (30 days, addendum v2 H12.5). Devices
+        are shared later by pairing (U7). Returns ids added."""
         st = self.ctx.st
         have = {f.get("id") for f in st.folders()}
         added = []
-        for fid, label, attr, kind, keep in BASE_FOLDERS:
+        for fid, label, attr, kind, _keep in BASE_FOLDERS:
             if fid in have:
                 continue
             path = getattr(self.ctx.paths, attr)
             write_folder_ignores(path, kind)
-            st.add_folder(fid, path, label, "sendreceive", versioning_simple(keep, 30))
+            st.add_folder(fid, path, label, "sendreceive", server_versioning())
             added.append(fid)
         return added
+
+    def _versioning_journal(self, fn=None) -> dict:
+        if fn is None:
+            d = self.ctx.state.read_json(VERSIONING_JOURNAL, default={})
+            return d if isinstance(d, dict) else {}
+        return self.ctx.state.update_json(VERSIONING_JOURNAL, fn, default={})
+
+    def ensure_server_versioning(self) -> list:
+        """H12.5 for EXISTING server folders "apps" and "files" (v1 made them with the simple versioner): switch them
+        to trashcan / 30 days without losing a version:
+        1. skip a folder somebody else paused (e.g. the mass-delete guard); it is retried at the next adoption;
+        2. record it in state\\stproc-versioning.json, pause it (no versioner runs while paused);
+        3. raise the mtime of every simple-format version to its tag time (fix_version_mtimes);
+        4. ONE config write: versioning = trashcan 30 days AND paused = false (no versioner of either kind runs
+           between the time fix and the switch, so every version the first trashcan clean sees has its archive time);
+        5. clear the record.
+        A hub that dies between 2 and 4 finds the record at its next adoption, finishes and unpauses. Returns the ids
+        switched."""
+        st = self.ctx.st
+        done = []
+        journal = self._versioning_journal()
+        try:
+            cfgs = {f.get("id"): f for f in (st.folders() or []) if isinstance(f, dict)}
+        except STError as e:
+            _log.warning("could not read the Syncthing folders for the versioning check: %s", e)
+            return done
+        for fid, _label, _attr, _kind, _keep in BASE_FOLDERS:
+            cfg = cfgs.get(fid)
+            if not cfg:
+                continue
+            ours = fid in (journal.get("paused_by_hub") or [])
+            if versioning_is_server(cfg.get("versioning")):
+                if ours and cfg.get("paused"):
+                    self._unpause_after_switch(fid)
+                elif ours:
+                    self._versioning_journal(lambda d: _drop_paused(d, fid))
+                continue
+            if cfg.get("paused") and not ours:
+                _log.info("folder %s is paused (not by the versioning switch); its versioner is switched later", fid)
+                continue
+            try:
+                self._versioning_journal(lambda d: _add_paused(d, fid))
+                if not cfg.get("paused"):
+                    st.pause_folder(fid, True)
+                n = fix_version_mtimes(versions_dir(cfg))
+                if n:
+                    _log.info("folder %s: %d old versions got their archive time as file time (kept 30 days)", fid, n)
+                new = dict(cfg)
+                new["versioning"] = server_versioning(cfg.get("versioning"))
+                new["paused"] = False
+                st.put(f"/rest/config/folders/{fid}", new)
+                self._versioning_journal(lambda d: _drop_paused(d, fid))
+                done.append(fid)
+            except (STError, OSError) as e:
+                _log.warning("could not switch folder %s to the trashcan versioner: %s", fid, e)
+                self._unpause_after_switch(fid)
+        return done
+
+    def _unpause_after_switch(self, fid: str) -> None:
+        try:
+            self.ctx.st.pause_folder(fid, False)
+            self._versioning_journal(lambda d: _drop_paused(d, fid))
+        except STError as e:
+            _log.warning("could not resume folder %s after the versioner switch: %s (retried at the next adoption)",
+                         fid, e)
 
     def _ours(self, pid: int) -> bool:
         img = image_path(pid)
