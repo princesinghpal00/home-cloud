@@ -24,14 +24,20 @@ is taken while the window is hidden.
 
 ## Install on a PC
 
-The PC must be on your Tailscale network. Open PowerShell and run:
+**Nothing to do on a PC that is joined to Home Cloud.** Its Home Cloud helper (the agent, 1.0.1 and later) installs
+the app by itself from the server - not from GitHub - checks the download's SHA-256, puts it in
+`%LOCALAPPDATA%\Programs\Home Cloud`, adds **Home Cloud** to the Desktop and the Start menu (replacing the old
+browser shortcut `Home Cloud.url`) and opens it once. When the server has a newer app, the helper updates it the next
+time the app is closed. The helper updates itself the same way.
+
+A PC on your Tailscale network that is not joined can install it with one line in PowerShell:
 
 ```powershell
 irm http://asus.taila43958.ts.net:8790/web/dl/install.ps1 | iex
 ```
 
-It installs into `%LOCALAPPDATA%\Programs\Home Cloud`, adds **Home Cloud** to the Desktop and the Start menu, and
-opens it. Run the same line again to update.
+The server publishes the app as `server/web/dl/HomeCloud.zip` plus `server/web/dl/app.json`
+(`{"version", "sha256", "size"}`); both are build output and not in this repository.
 
 ## What is in this repository
 

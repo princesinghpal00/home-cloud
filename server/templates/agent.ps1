@@ -43,7 +43,7 @@ param(
 )
 
 # The hub (hub.py init) reads the version from this exact line.
-$script:AgentVersion = '1.0.0'
+$script:AgentVersion = '1.0.1'
 
 # ------------------------------------------------------------------------------------------------ constants
 $script:HcSecretPattern = '(?i)apikey|api-key|password|token|secret'
@@ -76,6 +76,11 @@ $script:HcHubTarget = $null            # Resolve-HcHubTarget cache
 $script:HcParkPattern = 'Reverse Trading|Hankotrade'   # money-8: autostarts the join parked (join.ps1, L5 step 4)
 $script:HcParkSuffix = '.homecloud-disabled'
 $script:HcParkCheckS = 600             # look this often whether the parked autostarts may come back
+$script:HcAppCheckS = 600              # 1.0.1: look this often whether the Home Cloud app is installed and current
+$script:HcAppFirstCheckS = 30          # ... the first look this long after the agent starts
+$script:HcAppStatus = ''               # the last result, sent in the report as "app"
+$script:HcAppShortcutDirs = $null      # tests: folders for the shortcuts instead of the Desktop and the Start menu
+$script:HcAppNoStart = $false          # tests: never open the app after the first install
 
 $script:HcScriptPath = $MyInvocation.MyCommand.Path
 if (-not $script:HcScriptPath) { $script:HcScriptPath = $PSCommandPath }
@@ -2483,6 +2488,164 @@ function Start-HcAgentCopy {
     } catch { Write-HcLog ('Could not start the updated agent: ' + (Get-HcShortError $_)) 'ERROR' }
 }
 
+# ------------------------------------------------------------------------------------------------ the Home Cloud app (1.0.1)
+<#
+    The Home Cloud desktop app (2.x) is installed and kept current by the agent, so no PC needs a command or GitHub:
+    the hub serves web/dl/app.json (version, sha256) and web/dl/HomeCloud.zip; the agent fetches both through the
+    checked Tailscale address (Invoke-HcHubHttp), installs into %LOCALAPPDATA%\Programs\Home Cloud\app only when the
+    SHA-256 matches, writes the Desktop + Start menu shortcut "Home Cloud.lnk" and opens the app once after the first
+    install. An update never closes a running app: it waits until the app is closed.
+#>
+
+function Get-HcAppPaths {
+    $root = Join-Path $env:LOCALAPPDATA 'Programs\Home Cloud'
+    return @{ Root = $root; App = (Join-Path $root 'app'); New = (Join-Path $root 'app.new'); Old = (Join-Path $root 'app.old')
+        Exe = (Join-Path $root 'app\Home Cloud.exe'); Marker = (Join-Path $root 'app\installed.json'); Zip = (Join-Path $root 'download.zip') }
+}
+
+function Get-HcAppHubUrl {
+    <# The hub address for the app's shortcuts: client.json's hub, with the MagicDNS name for a single-label host. #>
+    param($Cfg)
+    $hub = [string]$Cfg.hub
+    try {
+        $u = [Uri]$hub
+        $fq = ([string]$Cfg.server_fqdn).Trim().TrimEnd('.')
+        if ($fq -and $fq -match '^[A-Za-z0-9.\-]+$' -and $u.Host -notmatch '\.' -and $u.HostNameType -eq [System.UriHostNameType]::Dns) {
+            $hub = '{0}://{1}:{2}/' -f $u.Scheme, $fq, $u.Port
+        }
+    } catch { }
+    if (-not $hub.EndsWith('/')) { $hub += '/' }
+    return $hub
+}
+
+function Set-HcAppShortcuts {
+    <# "Home Cloud.lnk" on the Desktop and in the Start menu -> the app; the old browser shortcut Home Cloud.url goes. #>
+    param([string]$Exe, [string]$Hub, [string]$WorkDir)
+    $dirs = $script:HcAppShortcutDirs
+    if (-not $dirs -and $env:HUB_STAGING -eq '1') {
+        # staging never touches the real Desktop / Start menu
+        $dirs = @((Join-Path $env:LOCALAPPDATA 'hc-test-desktop'), (Join-Path $env:LOCALAPPDATA 'hc-test-programs'))
+    }
+    if (-not $dirs) { $dirs = @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs')) }
+    $args0 = '--hub ' + $Hub
+    $sh = New-Object -ComObject WScript.Shell
+    try {
+        foreach ($dir in $dirs) {
+            if (-not $dir -or -not [System.IO.Directory]::Exists($dir)) { continue }
+            $p = Join-Path $dir 'Home Cloud.lnk'
+            $l = $sh.CreateShortcut($p)
+            if ([System.IO.File]::Exists($p) -and $l.TargetPath -eq $Exe -and $l.Arguments -eq $args0) { continue }
+            $l.TargetPath = $Exe
+            $l.Arguments = $args0
+            $l.WorkingDirectory = $WorkDir
+            $l.IconLocation = $Exe + ',0'
+            $l.Description = 'Home Cloud - your apps and Claude'
+            $l.Save()
+            Write-HcLog ('App shortcut written: ' + $p)
+        }
+    } finally {
+        try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($sh) } catch { }
+    }
+    try {
+        $url = Join-Path ([string]@($dirs)[0]) 'Home Cloud.url'
+        if ([System.IO.File]::Exists($url) -and [System.IO.File]::Exists($Exe)) {
+            if ([System.IO.File]::ReadAllText($url) -match '(?im)^URL=https?://[^/\s]+:8790/') {
+                [System.IO.File]::Delete($url)
+                Write-HcLog 'Removed the Desktop browser shortcut Home Cloud.url (the Home Cloud app replaces it)'
+            }
+        }
+    } catch { }
+}
+
+function Get-HcAppRunning {
+    param([string]$AppDir)
+    $pre = $AppDir.TrimEnd('\') + '\'
+    return @(Get-Process -Name 'Home Cloud' -ErrorAction SilentlyContinue | Where-Object {
+        $pp = $null; try { $pp = $_.Path } catch { }
+        $pp -and $pp.StartsWith($pre, [System.StringComparison]::OrdinalIgnoreCase) })
+}
+
+function Sync-HcDesktopApp {
+    <# Installs / updates the Home Cloud app from the hub. Returns a short result: current, installed, updated,
+       waiting (the app is open), or why nothing was done. Throws only on unexpected file errors. #>
+    param($Cfg, [string]$InfoPath = 'web/dl/app.json', [string]$ZipPath = 'web/dl/HomeCloud.zip')
+    if (-not $Cfg) { return 'no client.json yet' }
+    $p = Get-HcAppPaths
+    $info = Invoke-HcHubHttp -Cfg $Cfg -Path $InfoPath -TimeoutMs 15000 -MaxBytes 65536
+    if ($info.status -ne 200) { return ('no app package on the hub (' + $(if ($info.error) { $info.error } else { 'HTTP ' + $info.status }) + ')') }
+    $meta = $null
+    try { $meta = ConvertFrom-HcJsonText $info.body } catch { $meta = $null }
+    if (-not ($meta -is [System.Collections.IDictionary])) { return 'the hub app.json is not JSON' }
+    $sha = ([string]$meta['sha256']).Trim().ToUpperInvariant()
+    $ver = [string]$meta['version']
+    if ($sha -notmatch '^[0-9A-F]{64}$') { return 'the hub app.json has no valid sha256' }
+    $hub = Get-HcAppHubUrl $Cfg
+    $have = ''
+    if ([System.IO.File]::Exists($p.Marker) -and [System.IO.File]::Exists($p.Exe)) {
+        try {
+            $m = ConvertFrom-HcJsonText ([System.IO.File]::ReadAllText($p.Marker))
+            if ($m -is [System.Collections.IDictionary]) { $have = ([string]$m['sha256']).ToUpperInvariant() }
+        } catch { $have = '' }
+    }
+    if ($have -eq $sha) {
+        Set-HcAppShortcuts -Exe $p.Exe -Hub $hub -WorkDir $p.App
+        return ('current ' + $ver)
+    }
+    $first = -not [System.IO.File]::Exists($p.Exe)
+    if ((Get-HcAppRunning $p.App).Count -gt 0) { return ('update to ' + $ver + ' waits until the app is closed') }
+    $dl = Invoke-HcHubHttp -Cfg $Cfg -Path $ZipPath -TimeoutMs 180000 -MaxBytes 67108864
+    if ($dl.status -ne 200 -or $null -eq $dl.bytes) { return ('download failed: ' + $(if ($dl.error) { $dl.error } else { 'HTTP ' + $dl.status })) }
+    $hasher = [System.Security.Cryptography.SHA256]::Create()
+    try { $got = [BitConverter]::ToString($hasher.ComputeHash([byte[]]$dl.bytes)) -replace '-', '' } finally { $hasher.Dispose() }
+    if ($got -ne $sha) { return ('download damaged (SHA-256 ' + $got.Substring(0, 12) + '...), nothing changed') }
+    [void][System.IO.Directory]::CreateDirectory($p.Root)
+    try {
+        [System.IO.File]::WriteAllBytes($p.Zip, [byte[]]$dl.bytes)
+        if ([System.IO.Directory]::Exists($p.New)) { [System.IO.Directory]::Delete($p.New, $true) }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($p.Zip, $p.New)
+        if (-not [System.IO.File]::Exists((Join-Path $p.New 'Home Cloud.exe'))) { throw 'the package has no Home Cloud.exe' }
+        $mk = ConvertTo-HcJson ([ordered]@{ version = $ver; sha256 = $sha; installed_at = (Get-HcNow); by = ('agent ' + $script:AgentVersion) })
+        [System.IO.File]::WriteAllText((Join-Path $p.New 'installed.json'), $mk, (New-Object System.Text.UTF8Encoding($false)))
+        if ([System.IO.Directory]::Exists($p.Old)) { [System.IO.Directory]::Delete($p.Old, $true) }
+        if ([System.IO.Directory]::Exists($p.App)) { [System.IO.Directory]::Move($p.App, $p.Old) }
+        try { [System.IO.Directory]::Move($p.New, $p.App) }
+        catch {
+            if (-not [System.IO.Directory]::Exists($p.App) -and [System.IO.Directory]::Exists($p.Old)) { [System.IO.Directory]::Move($p.Old, $p.App) }
+            throw
+        }
+        if ([System.IO.Directory]::Exists($p.Old)) { try { [System.IO.Directory]::Delete($p.Old, $true) } catch { } }
+    } finally {
+        if ([System.IO.File]::Exists($p.Zip)) { try { [System.IO.File]::Delete($p.Zip) } catch { } }
+        if ([System.IO.Directory]::Exists($p.New)) { try { [System.IO.Directory]::Delete($p.New, $true) } catch { } }
+    }
+    Set-HcAppShortcuts -Exe $p.Exe -Hub $hub -WorkDir $p.App
+    if ($first -and -not $script:HcAppNoStart -and $env:HUB_STAGING -ne '1') {
+        try { Start-Process -FilePath $p.Exe -ArgumentList @('--hub', $hub) -WorkingDirectory $p.App -WindowStyle Normal -ErrorAction Stop }
+        catch { Write-HcLog ('Could not open the Home Cloud app: ' + (Get-HcShortError $_)) 'WARN' }
+    }
+    $what = 'updated'
+    if ($first) { $what = 'installed' }
+    Write-HcLog ('Home Cloud app {0} {1} in {2}' -f $ver, $what, $p.App)
+    return ($what + ' ' + $ver)
+}
+
+function Invoke-HcAppStep {
+    <# The loop's app step: never throws; logs a change of result once. #>
+    param($Cfg)
+    $r = ''
+    try { $r = [string](Sync-HcDesktopApp $Cfg) }
+    catch { $r = 'install failed: ' + (Get-HcShortError $_) }
+    $r = Limit-HcText $r 200
+    if ($r -ne $script:HcAppStatus) {
+        $lvl = 'INFO'
+        if ($r -match 'failed|damaged') { $lvl = 'WARN' }
+        Write-HcLog ('Home Cloud app: ' + $r) $lvl
+    }
+    $script:HcAppStatus = $r
+    return $r
+}
+
 # ------------------------------------------------------------------------------------------------ runtime cycles
 
 function Initialize-HcRuntime {
@@ -2682,6 +2845,7 @@ function Invoke-HcReportCycle {
     $out = @{ report = $null; reply = $null; notified = @(); actions = @(); update = [ordered]@{ result = 'none'; reason = ''; version = '' } }
     $report = New-HcReport -Cfg $cfg -Snap $script:Hc.snap -Computed $script:Hc.computed -Now $now -Since $mem.since -DiskFree (Get-HcDiskFree $cfg) -Progress $script:Hc.progress
     if ($script:Hc.autostarts) { $report['autostarts'] = [string]$script:Hc.autostarts }   # money-8 (extra field)
+    if ($script:HcAppStatus) { $report['app'] = [string]$script:HcAppStatus }               # 1.0.1 (extra field)
     $out.report = $report
     $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes((ConvertTo-HcJson $report))
     $resp = Invoke-HcHubHttp -Cfg $cfg -Method POST -Path 'api/agent/report' -Body $bytes -TimeoutMs 10000
@@ -2793,6 +2957,7 @@ function Start-HcWorkerLoop {
     if ($script:Hc.config_error) { Write-HcLog $script:Hc.config_error 'ERROR' }
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $nextKeeper = 0.0; $nextState = 0.0; $nextReport = 0.0; $nextConfig = 60.0; $nextEngines = 5.0; $nextPark = 20.0
+    $nextApp = [double]$script:HcAppFirstCheckS
     while (-not $Shared.Stop) {
         $t = $sw.Elapsed.TotalSeconds
         try {
@@ -2828,6 +2993,10 @@ function Start-HcWorkerLoop {
             if ($t -ge $nextPark) {
                 Update-HcParkedAutostarts
                 $nextPark = $t + $script:HcParkCheckS
+            }
+            if ($t -ge $nextApp) {
+                $nextApp = $t + $script:HcAppCheckS
+                [void](Invoke-HcAppStep $script:Hc.cfg)
             }
             if ($t -ge $nextState) {
                 Update-HcStatusCycle
