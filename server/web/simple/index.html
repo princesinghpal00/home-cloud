@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="dark">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Home Cloud</title>
+<style>html,body{background:#0d1117;color:#e6edf3;margin:0}</style>
+<link id="css" rel="stylesheet" href="/web/simple/app.css">
+</head>
+<body>
+<header id="bar">
+  <div id="tabs" role="tablist" aria-label="Open tabs"></div>
+  <div id="tools">
+    <button type="button" id="claudeBtn" class="tool" title="Chat with Claude"><span class="spark" aria-hidden="true">&#10035;</span> Claude</button>
+    <button type="button" id="settingsBtn" class="tool" title="Settings"><span aria-hidden="true">&#9881;</span> Settings</button>
+  </div>
+</header>
+
+<main id="content">
+  <section id="view-home" class="view">
+    <div class="col">
+      <h2>Apps</h2>
+      <div id="apps"></div>
+
+      <h2>Needs your input</h2>
+      <ol id="needs" class="needs"></ol>
+      <p id="needsNone" class="muted" hidden>Nothing needs you right now.</p>
+
+      <div id="uploadsBox" hidden>
+        <h2>Uploading</h2>
+        <div id="uploads"></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="view-claude" class="view" hidden>
+    <div class="chat">
+      <div class="chat-head">
+        <span class="chat-title"><span class="spark" aria-hidden="true">&#10035;</span> Claude</span>
+        <button type="button" id="newChat" class="small">New chat</button>
+      </div>
+      <div id="chatLog" class="chat-log" aria-live="polite"></div>
+      <form id="chatForm" class="chat-form" autocomplete="off">
+        <textarea id="chatInput" rows="2" placeholder="Message Claude... (Enter sends, Shift+Enter for a new line)"></textarea>
+        <div class="chat-buttons">
+          <button type="submit" id="sendBtn" class="primary">Send</button>
+          <button type="button" id="stopBtn" class="danger" hidden>Stop</button>
+        </div>
+      </form>
+    </div>
+  </section>
+
+  <section id="view-settings" class="view" hidden>
+    <div class="col">
+      <h2>Settings</h2>
+      <div class="card">
+        <h3>Reverse Trading &mdash; OANDA connection</h3>
+        <p id="rtStatus" class="muted">Loading...</p>
+        <div class="field">
+          <label for="liveToken">Live API token</label>
+          <input type="password" id="liveToken" spellcheck="false" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="liveAccount">Live account</label>
+          <div class="row">
+            <select id="liveAccount"></select>
+            <button type="button" class="small" data-load="live">Load accounts</button>
+          </div>
+        </div>
+        <details>
+          <summary>Practice (demo) account</summary>
+          <div class="field">
+            <label for="practiceToken">Practice API token</label>
+            <input type="password" id="practiceToken" spellcheck="false" autocomplete="off">
+          </div>
+          <div class="field">
+            <label for="practiceAccount">Practice account</label>
+            <div class="row">
+              <select id="practiceAccount"></select>
+              <button type="button" class="small" data-load="practice">Load accounts</button>
+            </div>
+          </div>
+        </details>
+        <div class="row actions">
+          <button type="button" id="saveRt" class="primary">Save</button>
+          <span id="rtMsg" class="msg"></span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div id="view-app" class="view" hidden><div id="appWait" class="app-wait">Opening...</div></div>
+</main>
+
+<script src="/web/simple/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<title>Home Cloud</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/web/hub.css">
+</head>
+<body>
+<header class="top">
+  <div class="topline">
+    <span class="brand">Home Cloud</span>
+    <span id="conn" class="conn" hidden></span>
+    <button type="button" id="help-btn" class="linkish">Help</button>
+  </div>
+  <div id="indicator" class="indicator st-unknown" role="status" aria-live="polite">
+    <span class="ind-icon" aria-hidden="true"><span id="ind-glyph" class="ind-glyph">&#8230;</span></span>
+    <div class="ind-body">
+      <div id="ind-text" class="ind-text">Connecting to Home Cloud...</div>
+      <div id="ind-detail" class="ind-detail"></div>
+      <div id="ind-doctor" class="ind-doctor" hidden></div>
+    </div>
+  </div>
+  <div id="upload-total" class="total" hidden>
+    <div class="prog-label">
+      <span class="prog-title">Files left to upload</span>
+      <span id="total-text" class="prog-text"></span>
+    </div>
+    <div class="bar big" role="progressbar" aria-label="Files left to upload" aria-valuemin="0" aria-valuemax="100" id="total-bar"><div class="fill" id="total-fill"></div></div>
+    <div id="total-sub" class="muted small"></div>
+  </div>
+</header>
+
+<div id="banners" class="banners"></div>
+
+<nav class="tabs" role="tablist" aria-label="Sections">
+  <a href="#home" role="tab" data-tab="home">Home</a>
+  <a href="#computers" role="tab" data-tab="computers">Computers</a>
+  <a href="#apps" role="tab" data-tab="apps">Apps</a>
+  <a href="#files" role="tab" data-tab="files">Files</a>
+  <a href="#chat" role="tab" data-tab="chat">Chat <span id="chat-badge" class="badge" hidden></span></a>
+  <a href="#activity" role="tab" data-tab="activity">Activity</a>
+  <a href="#storage" role="tab" data-tab="storage">Storage</a>
+</nav>
+
+<main>
+  <section id="tab-home" class="tab" role="tabpanel" hidden>
+    <div id="needs" class="cards"></div>
+    <h2>Computers</h2>
+    <div id="home-devices" class="devices"></div>
+    <div id="home-notes" class="notes"></div>
+  </section>
+
+  <section id="tab-computers" class="tab" role="tabpanel" hidden>
+    <h2>Computers</h2>
+    <div id="comp-devices" class="devices detailed"></div>
+    <div id="pending-box"></div>
+    <div class="panel" id="add-computer">
+      <h2>Add a computer</h2>
+      <form id="add-form" autocomplete="off">
+        <label class="check"><input type="checkbox" id="add-files" checked> Files (the Cloud folder)</label>
+        <label class="check"><input type="checkbox" id="add-apps"> Apps (the APPLICATIONS folder)</label>
+        <label class="field" id="add-path-row" hidden>Apps folder on that computer (optional)
+          <input type="text" id="add-path" maxlength="260" spellcheck="false" placeholder="Leave empty to find it automatically">
+        </label>
+        <button type="submit" class="primary" id="add-submit">Create the join line</button>
+      </form>
+      <div id="add-error" class="error" hidden></div>
+      <div id="add-result" hidden>
+        <ol class="steps">
+          <li>On the new computer: install Tailscale and sign in with your account.</li>
+          <li>Open PowerShell (not as admin).</li>
+          <li>Paste this line and press Enter:</li>
+        </ol>
+        <div class="copyrow">
+          <input type="text" id="add-line" readonly spellcheck="false" aria-label="Join line">
+          <button type="button" id="add-copy" class="primary">Copy</button>
+        </div>
+        <div id="add-valid" class="muted small">Valid 30 minutes, once.</div>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-apps" class="tab" role="tabpanel" hidden>
+    <div id="engine" class="panel"></div>
+    <h2>Apps</h2>
+    <p class="muted small">Apps run on the server. Other computers never download them: open them from here.</p>
+    <div id="apps-list" class="apps"></div>
+  </section>
+
+  <section id="tab-files" class="tab" role="tabpanel" hidden>
+    <div id="roots" class="roots" role="toolbar" aria-label="Folders"></div>
+    <div class="toolbar">
+      <button type="button" id="f-up">Up</button>
+      <button type="button" id="f-refresh">Refresh</button>
+      <button type="button" id="f-mkdir">New folder</button>
+      <button type="button" id="f-upload">Upload files</button>
+      <button type="button" id="f-upload-dir">Upload a folder</button>
+      <button type="button" id="f-versions">Old versions</button>
+      <button type="button" id="f-trash">Trash</button>
+      <input type="file" id="f-input" multiple hidden>
+      <input type="file" id="f-input-dir" multiple webkitdirectory hidden>
+    </div>
+    <div id="crumbs" class="crumbs"></div>
+    <div id="f-note" class="muted small"></div>
+    <div id="uploads" class="panel" hidden>
+      <div class="prog-label"><span class="prog-title">Uploading to the server</span><span id="up-total-text" class="prog-text"></span></div>
+      <div class="bar" id="up-total-bar"><div class="fill" id="up-total-fill"></div></div>
+      <div id="up-list" class="up-list"></div>
+    </div>
+    <div id="drop" class="drop">
+      <div id="f-list" class="flist"></div>
+    </div>
+    <div id="f-side" class="panel" hidden>
+      <div class="side-head"><h3 id="f-side-title"></h3><button type="button" id="f-side-close" class="linkish">Close</button></div>
+      <div id="f-side-body"></div>
+    </div>
+  </section>
+
+  <section id="tab-chat" class="tab" role="tabpanel" hidden>
+    <div id="chat-status" class="chat-status"></div>
+    <div id="chat-log" class="chat-log" aria-live="polite"></div>
+    <form id="chat-form" class="chat-form" autocomplete="off">
+      <textarea id="chat-input" rows="2" maxlength="4000" placeholder="Ask Home Cloud anything, for example: why is home-pc red?" aria-label="Message"></textarea>
+      <button type="submit" class="primary" id="chat-send">Send</button>
+    </form>
+  </section>
+
+  <section id="tab-activity" class="tab" role="tabpanel" hidden>
+    <div id="activity"></div>
+  </section>
+
+  <section id="tab-storage" class="tab" role="tabpanel" hidden>
+    <div id="storage"></div>
+  </section>
+</main>
+
+<div id="popup" class="popup" role="alertdialog" aria-labelledby="popup-title" hidden>
+  <div id="popup-title" class="popup-title">Home Cloud needs you</div>
+  <div id="popup-text" class="popup-text"></div>
+  <div class="popup-actions">
+    <button type="button" id="popup-open" class="primary">Answer in the chat</button>
+    <button type="button" id="popup-close">Later</button>
+  </div>
+</div>
+
+<div id="modal" class="modal" hidden>
+  <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <h3 id="modal-title"></h3>
+    <div id="modal-text" class="modal-text"></div>
+    <div id="modal-extra"></div>
+    <div class="modal-actions">
+      <button type="button" id="modal-cancel">Cancel</button>
+      <button type="button" id="modal-ok" class="primary">OK</button>
+    </div>
+  </div>
+</div>
+
+<div id="toasts" class="toasts" aria-live="polite"></div>
+<noscript><p class="error">Home Cloud needs JavaScript to show its status.</p></noscript>
+<script src="/web/hub.js"></script>
+</body>
+</html>

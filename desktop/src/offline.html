@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="dark">
+<title>Home Cloud</title>
+<style>
+  :root { --bg:#0d1117; --panel:#161b22; --text:#e6edf3; --muted:#9198a1; --line:#30363d; --accent:#4493f8;
+          --idle:#3fb950; --syncing:#4493f8; --error:#f85149; --needs:#d29922; --grey:#6e7681; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--text);
+               font:15px/1.5 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif; }
+  body { display:flex; align-items:center; justify-content:center; }
+  .card { width:min(560px, 90vw); background:var(--panel); border:1px solid var(--line); border-radius:12px;
+          padding:28px 32px; box-shadow:0 8px 24px rgba(0,0,0,.4); }
+  h1 { font-size:20px; font-weight:600; margin:0 0 6px; display:flex; align-items:center; gap:10px; }
+  .dot { width:12px; height:12px; border-radius:50%; background:var(--grey); flex:none; }
+  .dot.idle { background:var(--idle); } .dot.syncing { background:var(--syncing); }
+  .dot.error { background:var(--error); } .dot.needs_you { background:var(--needs); }
+  p { margin:6px 0; } .muted { color:var(--muted); font-size:13px; }
+  .row { display:flex; gap:10px; margin-top:18px; flex-wrap:wrap; }
+  button { background:#21262d; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px 16px;
+           font:inherit; cursor:pointer; } button:hover { background:#30363d; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  .box { margin-top:18px; padding:14px 16px; border:1px solid var(--line); border-radius:10px; }
+  .box h2 { font-size:14px; margin:0 0 8px; font-weight:600; display:flex; gap:8px; align-items:center; }
+  progress { width:100%; height:8px; appearance:none; border:none; background:#262c36; border-radius:4px; overflow:hidden; }
+  progress::-webkit-progress-bar { background:#262c36; } progress::-webkit-progress-value { background:var(--syncing); }
+  .hidden { display:none !important; }
+</style>
+</head>
+<body>
+<div class="card" role="main">
+  <h1><span class="dot error" id="dot"></span><span id="title">Home Cloud can't reach the server right now</span></h1>
+  <p id="reason" class="muted"></p>
+  <p id="retry"></p>
+  <div class="row">
+    <button class="primary" id="btnRetry" type="button">Try again now</button>
+    <button id="btnFolder" type="button" class="hidden">Open my Home Cloud folder</button>
+  </div>
+  <div class="box hidden" id="pcBox">
+    <h2><span class="dot" id="pcDot"></span><span>This computer</span></h2>
+    <p id="pcText"></p>
+    <div id="upWrap" class="hidden"><progress id="upBar" max="100" value="0"></progress><p class="muted" id="upText"></p></div>
+    <p class="muted" id="queueText"></p>
+  </div>
+  <p class="muted" id="safe"></p>
+</div>
+<script>
+(function () {
+  "use strict";
+  var wv = window.chrome && window.chrome.webview;
+  var state = { mode: "pc", server: "the server", next: 0, timer: null };
+  function $(id) { return document.getElementById(id); }
+  function text(id, t) { $(id).textContent = t == null ? "" : String(t); }
+  function show(id, on) { $(id).classList.toggle("hidden", !on); }
+  function send(o) { if (wv) wv.postMessage(o); }
+  function fmtBytes(b) {
+    b = Number(b) || 0; if (b < 1024) return Math.max(0, Math.round(b)) + " B";
+    var u = ["KB", "MB", "GB", "TB"], i = -1; do { b /= 1024; i++; } while (b >= 1024 && i < u.length - 1);
+    return (b >= 10 ? Math.round(b) : Math.round(b * 10) / 10) + " " + u[i];
+  }
+  function tick() {
+    if (state.next > 0) {
+      var s = Math.max(0, Math.round((state.next - Date.now()) / 1000));
+      text("retry", s > 0 ? "Trying again in " + s + " s..." : "Trying again...");
+    } else text("retry", "Trying again...");
+  }
+  function onOffline(m) {
+    state.mode = m.mode || state.mode; state.server = m.server || state.server;
+    if (state.mode === "server") {
+      text("title", "The Home Cloud service on this computer is not answering");
+      text("safe", "It restarts by itself after a moment. Nothing is lost. If this stays for more than a few minutes, restart the computer.");
+    } else {
+      text("title", "Home Cloud can't reach " + state.server + " right now");
+      text("safe", "Your files on this PC are safe and you can keep using them. Anything new uploads by itself as soon as " + state.server + " is back.");
+    }
+    text("reason", m.reason ? "Why: " + m.reason : "");
+    state.next = m.next_retry_s > 0 ? Date.now() + m.next_retry_s * 1000 : 0;
+    show("btnFolder", !!m.local_folder);
+    tick();
+  }
+  function onAgent(st, fresh) {
+    if (!st) { show("pcBox", false); return; }
+    show("pcBox", true);
+    var s = fresh ? (st.state || "starting") : "starting";
+    $("pcDot").className = "dot " + s;
+    text("pcText", fresh ? (st.text || st.detail || "") : "The Home Cloud agent on this PC is not running right now.");
+    var p = st.progress || {}, items = Number(p.upload_items) || 0, bytes = Number(p.upload_bytes) || 0;
+    if (fresh && (items > 0 || bytes > 0)) {
+      show("upWrap", true); $("upBar").value = Math.max(0, Math.min(100, Number(p.upload_pct) || 0));
+      text("upText", "Waiting to upload: " + items + (items === 1 ? " file" : " files") + ", " + fmtBytes(bytes));
+    } else show("upWrap", false);
+    var q = st.queue || {};
+    text("queueText", fresh && Number(q.items) > 0 ? "In the upload queue: " + q.items + (Number(q.items) === 1 ? " file" : " files") + ", " + fmtBytes(q.bytes) : "");
+  }
+  if (wv) wv.addEventListener("message", function (ev) {
+    var m = ev.data; if (!m || typeof m !== "object") return;
+    if (m.event === "offline") onOffline(m);
+    else if (m.event === "agent" || m.event === "agentStatus") onAgent(m.status, !!m.fresh);
+  });
+  $("btnRetry").addEventListener("click", function () { state.next = 0; tick(); send({ cmd: "retry" }); });
+  $("btnFolder").addEventListener("click", function () { send({ cmd: "openLocalFolder" }); });
+  state.timer = setInterval(tick, 1000);
+  send({ cmd: "hello", page: "offline" });
+})();
+</script>
+</body>
+</html>

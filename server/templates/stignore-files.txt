@@ -1,0 +1,13 @@
+(?d)~$*
+(?d)*.tmp
+(?d)*.crdownload
+(?d)*.part
+(?d)*.hubpart
+(?d)Thumbs.db
+(?d)desktop.ini
+(?d).DS_Store
+(?d)__pycache__
+(?d)node_modules
+(?d).venv
+.git
+#include .stglobalignore

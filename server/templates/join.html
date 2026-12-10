@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Home Cloud - Add a computer</title>
+<style>
+  :root { color-scheme: light dark; --bg:#f6f7f9; --card:#fff; --fg:#1d2330; --muted:#5d6675; --line:#d9dde4;
+          --blue:#1a73e8; --green:#188038; --red:#c5221f; --amber:#b06000; --track:#e3e7ee; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#14171c; --card:#1d2229; --fg:#e7eaf0; --muted:#9aa3b2; --line:#323946; --blue:#6ea8ff;
+            --green:#5cc27a; --red:#ff7b72; --amber:#f0b45a; --track:#2c333e; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.45 "Segoe UI", system-ui, sans-serif; background:var(--bg); color:var(--fg); }
+  header { padding:14px 20px; border-bottom:1px solid var(--line); display:flex; gap:16px; align-items:center; flex-wrap:wrap; }
+  header h1 { font-size:20px; margin:0; }
+  header a { color:var(--blue); text-decoration:none; }
+  main { max-width:860px; margin:0 auto; padding:18px 16px 40px; }
+  section { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px 18px; margin:0 0 16px; }
+  h2 { font-size:17px; margin:0 0 10px; }
+  label { display:inline-flex; gap:6px; align-items:center; margin-right:18px; }
+  input[type=text] { width:100%; padding:7px 9px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); font:inherit; }
+  button { font:inherit; padding:7px 14px; border-radius:6px; border:1px solid var(--blue); background:var(--blue); color:#fff; cursor:pointer; }
+  button.plain { background:transparent; color:var(--blue); }
+  button.danger { background:transparent; color:var(--red); border-color:var(--red); }
+  button:disabled { opacity:.55; cursor:default; }
+  .muted { color:var(--muted); }
+  .err { color:var(--red); }
+  .ok { color:var(--green); }
+  .line { display:flex; gap:8px; align-items:stretch; margin:10px 0; }
+  .line code { flex:1; padding:9px 10px; border:1px solid var(--line); border-radius:6px; background:var(--bg); font:14px Consolas, monospace; overflow-wrap:anywhere; }
+  ol { margin:8px 0 0 20px; padding:0; }
+  .pc { border-top:1px solid var(--line); padding:12px 0; }
+  .pc:first-of-type { border-top:none; }
+  .pc .top { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  .dot { width:11px; height:11px; border-radius:50%; background:var(--muted); display:inline-block; }
+  .dot.on { background:var(--green); } .dot.sync { background:var(--blue); }
+  .grow { flex:1; }
+  .bar { margin-top:6px; }
+  .bar .lbl { display:flex; justify-content:space-between; gap:10px; font-size:13px; }
+  progress { width:100%; height:12px; appearance:none; -webkit-appearance:none; border:none; border-radius:6px; background:var(--track); overflow:hidden; }
+  progress::-webkit-progress-bar { background:var(--track); border-radius:6px; }
+  progress::-webkit-progress-value { background:var(--blue); border-radius:6px; transition:width .8s ease; }
+  progress::-moz-progress-bar { background:var(--blue); border-radius:6px; }
+  progress.thin { height:6px; }
+  progress.done::-webkit-progress-value { background:var(--green); }
+  progress.done::-moz-progress-bar { background:var(--green); }
+  .hidden { display:none; }
+  .tag { font-size:12px; padding:1px 7px; border-radius:10px; border:1px solid var(--line); color:var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Home Cloud - Add a computer</h1>
+  <a href="/">Back to the dashboard</a>
+</header>
+<main>
+  <section id="total" class="hidden">
+    <h2>Files left to upload</h2>
+    <div class="bar"><div class="lbl"><span id="totalText"></span><span id="totalPct"></span></div>
+      <progress id="totalBar" max="100" value="0"></progress></div>
+  </section>
+
+  <section>
+    <h2>Set up a computer</h2>
+    <p class="muted">Tick what this computer should sync. Files = your own cloud folder. Apps = your APPLICATIONS folder
+      (usually only the first computer has it).</p>
+    <div>
+      <label><input type="checkbox" id="files" checked> Files</label>
+      <label><input type="checkbox" id="apps"> Apps</label>
+    </div>
+    <div id="pathRow" style="margin-top:10px">
+      <label for="appsPath" class="muted" style="display:block;margin-bottom:4px">Apps folder on that computer (optional;
+        found automatically when empty), e.g. C:\Users\me\Desktop\APPLICATIONS</label>
+      <input type="text" id="appsPath" maxlength="260" autocomplete="off" spellcheck="false">
+    </div>
+    <p style="margin-top:12px"><button id="make">Make the join line</button> <span id="makeErr" class="err"></span></p>
+
+    <div id="codeBox" class="hidden">
+      <div class="line"><code id="line"></code><button id="copy" class="plain">Copy</button></div>
+      <div class="muted" id="valid"></div>
+      <ol>
+        <li>On the new computer: install Tailscale and sign in with your account.</li>
+        <li>Open PowerShell (a normal window, not as admin, and not through Claude).</li>
+        <li>Paste the line and press Enter. It sets everything up and shows a progress bar.</li>
+      </ol>
+      <p class="muted">The line uses asus's full Tailscale name (asus.&lt;your tailnet&gt;.ts.net), so it reaches asus
+        only through Tailscale, even on a network that has its own "asus".</p>
+      <p id="codeState" class="muted"></p>
+      <div id="newPc" class="hidden">
+        <div class="bar"><div class="lbl"><span>Files left to upload from <b id="newName"></b></span><span id="newPct"></span></div>
+          <progress id="newUp" max="100" value="0"></progress></div>
+        <div class="bar"><div class="lbl"><span class="muted">Files left to download to it</span><span id="newDnPct" class="muted"></span></div>
+          <progress id="newDn" class="thin" max="100" value="0"></progress></div>
+        <div class="muted" id="newText"></div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Computers</h2>
+    <div id="pcs"><p class="muted">Loading...</p></div>
+    <p id="listErr" class="err"></p>
+  </section>
+</main>
+<script>
+"use strict";
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var code = "";
+  var codeExpires = 0;
+  var newDevice = "";
+  var appsTouched = false;
+
+  function getJSON(url) {
+    return fetch(url, { cache: "no-store" }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        if (!r.ok) { throw new Error((j && j.error) || ("HTTP " + r.status)); }
+        return j;
+      });
+    });
+  }
+  function postJSON(url, body) {
+    return fetch(url, { method: "POST", cache: "no-store",
+      headers: { "Content-Type": "application/json", "X-HUB": "1" }, body: JSON.stringify(body || {}) })
+      .then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (j) {
+          if (!r.ok) { throw new Error((j && j.error) || ("HTTP " + r.status)); }
+          return j;
+        });
+      });
+  }
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) { e.className = cls; }
+    if (text !== undefined && text !== null) { e.textContent = String(text); }
+    return e;
+  }
+  function bytes(n) {
+    n = Number(n) || 0;
+    var u = ["B", "KB", "MB", "GB", "TB"], i = 0;
+    while (Math.abs(n) >= 1000 && i < 4) { n /= 1000; i++; }
+    if (i === 0) { return Math.round(n) + " B"; }
+    return (n >= 10 ? n.toFixed(0) : n.toFixed(1)) + " " + u[i];
+  }
+  function eta(s) {
+    if (!s) { return ""; }
+    if (s < 90) { return Math.round(s) + " s"; }
+    if (s < 5400) { return Math.round(s / 60) + " min"; }
+    return (s / 3600).toFixed(1) + " h";
+  }
+  function leftText(items, b, e) {
+    items = Number(items) || 0; b = Number(b) || 0;
+    if (items <= 0 && b <= 0) { return "Up to date"; }
+    var t = items + " file" + (items === 1 ? "" : "s") + ", " + bytes(b) + " left";
+    if (e) { t += ", ~" + eta(e); }
+    return t;
+  }
+  function pctText(p) { return (p === null || p === undefined) ? "" : (Math.round(p * 10) / 10) + "%"; }
+  function setBar(bar, p) {
+    var v = (p === null || p === undefined) ? 0 : Math.max(0, Math.min(100, Number(p)));
+    bar.value = v;
+    bar.classList.toggle("done", v >= 100);
+  }
+
+  // ---- make a join line ----
+  $("apps").addEventListener("change", function () { appsTouched = true; $("pathRow").style.opacity = $("apps").checked ? "1" : ".5"; });
+  $("make").addEventListener("click", function () {
+    $("makeErr").textContent = "";
+    var files = $("files").checked, apps = $("apps").checked;
+    if (!files && !apps) { $("makeErr").textContent = "Tick Files, Apps or both."; return; }
+    $("make").disabled = true;
+    postJSON("/api/join/new-code", { files: files, apps: apps, apps_path: apps ? $("appsPath").value.trim() : "" })
+      .then(function (j) {
+        code = j.code; codeExpires = j.expires_at; newDevice = "";
+        $("line").textContent = j.line;
+        var until = new Date(j.expires_at * 1000);
+        $("valid").textContent = "Valid 30 minutes, once (until " + until.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) + ").";
+        $("codeBox").classList.remove("hidden");
+        $("newPc").classList.add("hidden");
+        $("codeState").textContent = "Waiting for the computer to use the line...";
+        $("codeState").className = "muted";
+      })
+      .catch(function (e) { $("makeErr").textContent = e.message; })
+      .then(function () { $("make").disabled = false; });
+  });
+  $("copy").addEventListener("click", function () {
+    var t = $("line").textContent;
+    var done = function () { $("copy").textContent = "Copied"; setTimeout(function () { $("copy").textContent = "Copy"; }, 1500); };
+    if (navigator.clipboard && window.isSecureContext) { navigator.clipboard.writeText(t).then(done, fallback); } else { fallback(); }
+    function fallback() {
+      var ta = document.createElement("textarea");
+      ta.value = t; ta.setAttribute("readonly", ""); ta.style.position = "fixed"; ta.style.opacity = "0";
+      document.body.appendChild(ta); ta.select();
+      try { document.execCommand("copy"); done(); } catch (e) { /* select the text for a manual copy */ }
+      document.body.removeChild(ta);
+    }
+  });
+
+  // ---- code status + the new computer's progress ----
+  function pollCode() {
+    if (!code) { return; }
+    getJSON("/api/join/code-status?code=" + encodeURIComponent(code)).then(function (s) {
+      if (s.state === "waiting") {
+        var left = Math.max(0, Math.round((codeExpires * 1000 - Date.now()) / 60000));
+        $("codeState").textContent = "Waiting for the computer to use the line... (" + left + " min left)";
+      } else if (s.state === "expired") {
+        $("codeState").textContent = "This line has expired. Make a new one."; code = "";
+      } else if (s.state === "used") {
+        newDevice = s.device_id || "";
+        $("codeState").textContent = (s.name || "The computer") + " joined.";
+        $("codeState").className = "ok";
+      } else {
+        $("codeState").textContent = "Unknown line."; code = "";
+      }
+    }).catch(function () { /* next poll */ });
+  }
+  function showNew(d) {
+    if (!d) { return; }
+    var p = d.progress || {};
+    $("newPc").classList.remove("hidden");
+    $("newName").textContent = d.name;
+    setBar($("newUp"), p.upload_pct);
+    $("newPct").textContent = pctText(p.upload_pct);
+    setBar($("newDn"), p.download_pct);
+    $("newDnPct").textContent = pctText(p.download_pct);
+    $("newText").textContent = (d.text || "") + (p.source === "server" ? " (server view)" : "");
+  }
+
+  // ---- all computers ----
+  function renderPcs(j) {
+    var box = $("pcs");
+    box.textContent = "";
+    var devs = j.devices || [];
+    if (!appsTouched) { $("apps").checked = !j.apps_taken; $("pathRow").style.opacity = $("apps").checked ? "1" : ".5"; }
+    if (!devs.length) { box.appendChild(el("p", "muted", "No computer has joined yet.")); }
+    devs.forEach(function (d) {
+      var p = d.progress || {};
+      var row = el("div", "pc");
+      var top = el("div", "top");
+      var busy = (p.upload_items > 0 || p.download_items > 0 || p.upload_bytes > 0 || p.download_bytes > 0);
+      top.appendChild(el("span", "dot" + (d.connected ? (busy ? " sync" : " on") : "")));
+      top.appendChild(el("b", "", d.name));
+      top.appendChild(el("span", "muted", d.connected ? "connected" : "not connected"));
+      (d.folders || []).forEach(function (f) {
+        top.appendChild(el("span", "tag", f.label + (f.pc_type === "receiveonly" ? " (review)" : "")));
+      });
+      top.appendChild(el("span", "grow"));
+      var rm = el("button", "danger", "Remove");
+      rm.addEventListener("click", function () {
+        if (!window.confirm("Remove " + d.name + " from Home Cloud?\n\nIt stops syncing with the server. No files are deleted on either side.")) { return; }
+        rm.disabled = true;
+        postJSON("/api/devices/" + encodeURIComponent(d.device_id) + "/remove", {})
+          .then(refresh).catch(function (e) { $("listErr").textContent = e.message; rm.disabled = false; });
+      });
+      top.appendChild(rm);
+      row.appendChild(top);
+      var b1 = el("div", "bar");
+      var l1 = el("div", "lbl");
+      l1.appendChild(el("span", "", "Files left to upload: " + leftText(p.upload_items, p.upload_bytes, p.upload_eta_s)));
+      l1.appendChild(el("span", "", pctText(p.upload_pct)));
+      b1.appendChild(l1);
+      var pr1 = document.createElement("progress"); pr1.max = 100; setBar(pr1, p.upload_pct); b1.appendChild(pr1);
+      row.appendChild(b1);
+      var b2 = el("div", "bar");
+      var l2 = el("div", "lbl muted");
+      l2.appendChild(el("span", "", "Download: " + leftText(p.download_items, p.download_bytes, p.download_eta_s)));
+      l2.appendChild(el("span", "", pctText(p.download_pct)));
+      b2.appendChild(l2);
+      var pr2 = document.createElement("progress"); pr2.max = 100; pr2.className = "thin"; setBar(pr2, p.download_pct); b2.appendChild(pr2);
+      row.appendChild(b2);
+      if (p.source === "server") { row.appendChild(el("div", "muted", "(server view - the computer's own report is not fresh)")); }
+      box.appendChild(row);
+      if (newDevice && d.device_id === newDevice) { showNew(d); }
+    });
+    var t = j.upload_total || {};
+    if ((t.items || 0) > 0 || (t.bytes || 0) > 0) {
+      $("total").classList.remove("hidden");
+      $("totalText").textContent = leftText(t.items, t.bytes, t.eta_s);
+      $("totalPct").textContent = pctText(t.pct);
+      setBar($("totalBar"), t.pct);
+    } else { $("total").classList.add("hidden"); }
+  }
+  function refresh() {
+    return getJSON("/api/pair/devices").then(function (j) { $("listErr").textContent = ""; renderPcs(j); })
+      .catch(function (e) { $("listErr").textContent = "Could not load the computers: " + e.message; });
+  }
+  refresh();
+  setInterval(function () { pollCode(); refresh(); }, 3000);
+})();
+</script>
+</body>
+</html>

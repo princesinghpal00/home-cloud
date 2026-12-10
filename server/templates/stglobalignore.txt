@@ -1,0 +1,3 @@
+// Server Hub - SHARED extra ignore rules for this folder (synced to every computer).
+// The mandatory rules (data, secrets, .git, caches) live in each computer's local .stignore and cannot be undone here.
+// Add one Syncthing pattern per line below; use "/" as the separator.
