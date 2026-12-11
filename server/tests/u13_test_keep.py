@@ -222,12 +222,12 @@ class TestRollbackToAnAgentWithoutKeepLists(KeepBase):
         self.keep_bytes = c.rb(os.path.join(self.f, ".stkeep"))
 
     def offer(self, keeps_lists):
-        new = c.rb(c.AGENT_PS1).replace(b"$script:AgentVersion = '2.0.4'", b"$script:AgentVersion = '2.0.5'")
+        new = c.rb(c.AGENT_PS1).replace(b"$script:AgentVersion = '2.0.5'", b"$script:AgentVersion = '2.0.6'")
         if not keeps_lists:
             # like 1.0.2: no keep-list code at all
             new = new.replace(b"\nfunction Invoke-HcAutoKeep {", b"\nfunction Invoke-HcOldAutoKeep {")
         HUB.agent_ps1 = new
-        HUB.agent_offer = {"version": "2.0.5", "sha256": s.sha_hex(new)}
+        HUB.agent_offer = {"version": "2.0.6", "sha256": s.sha_hex(new)}
         return new
 
     def test_v1_layout_is_put_back_before_an_agent_without_keep_lists_takes_over(self):
@@ -249,7 +249,7 @@ class TestRollbackToAnAgentWithoutKeepLists(KeepBase):
         log = s.agent_log(self.home)
         self.assertIn("has no keep lists: putting back the v1 folder layout", log)
         self.assertIn("v1 layout put back for the older agent - everything syncs again", log)
-        self.assertLess(log.index("v1 layout put back"), log.index("Agent updated to 2.0.5"))
+        self.assertLess(log.index("v1 layout put back"), log.index("Agent updated to 2.0.6"))
 
     def test_a_normal_update_leaves_the_keep_layout_alone(self):
         ign = c.rb(os.path.join(self.f, ".stignore"))

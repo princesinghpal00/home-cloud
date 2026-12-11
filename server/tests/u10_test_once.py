@@ -81,7 +81,7 @@ class OnceBase(unittest.TestCase):
         self.assertIsInstance(rep["device_id"], str)
         self.assertIsInstance(rep["name"], str)
         self.assertIsInstance(rep["computer"], str)
-        self.assertEqual(rep["agent_version"], "2.0.4")
+        self.assertEqual(rep["agent_version"], "2.0.5")
         self.assertIsInstance(rep["at"], int)
         self.assertIsInstance(rep["since"], int)
         self.assertLessEqual(rep["since"], rep["at"])
@@ -688,15 +688,15 @@ class TestActions(OnceBase):
 
 
 class TestSelfUpdate(OnceBase):
-    def make_new_agent(self, version="2.0.5", break_it=False):
+    def make_new_agent(self, version="2.0.6", break_it=False):
         src = c.rb(c.AGENT_PS1)
-        new = src.replace(b"$script:AgentVersion = '2.0.4'", ("$script:AgentVersion = '%s'" % version).encode())
+        new = src.replace(b"$script:AgentVersion = '2.0.5'", ("$script:AgentVersion = '%s'" % version).encode())
         new = new.replace(b"# The hub (hub.py init) reads", b"# updated copy\r\n# The hub (hub.py init) reads")
         if break_it:
             new += b"\r\nfunction Broken-Thing {\r\n    if ($true) {\r\n"
         return new
 
-    def offer(self, data, version="2.0.5", sha=None):
+    def offer(self, data, version="2.0.6", sha=None):
         HUB.agent_ps1 = data
         HUB.report_reply = {"ok": True, "open_questions": 0,
                             "agent": {"version": version, "sha256": sha or hashlib.sha256(data).hexdigest()}}
@@ -707,16 +707,16 @@ class TestSelfUpdate(OnceBase):
         new = self.make_new_agent()
         self.offer(new)
         out = self.once(base, home)
-        self.assertEqual(out["update"], {"result": "updated", "reason": "", "version": "2.0.5"})
+        self.assertEqual(out["update"], {"result": "updated", "reason": "", "version": "2.0.6"})
         self.assertEqual(c.rb(os.path.join(home, "agent.ps1")), new)
         self.assertEqual(c.rb(os.path.join(home, "agent.ps1.prev")), old)
         self.assertFalse(os.path.exists(os.path.join(home, "agent.ps1.new")))
         self.assertIn("/agent/agent.ps1", HUB.gets)
         # the updated file runs and reports its new version
-        HUB.report_reply = {"ok": True, "agent": {"version": "2.0.5", "sha256": hashlib.sha256(new).hexdigest()}}
+        HUB.report_reply = {"ok": True, "agent": {"version": "2.0.6", "sha256": hashlib.sha256(new).hexdigest()}}
         HUB.gets.clear()
         out = self.once(base, home)
-        self.assertEqual(self.last_report()["json"]["agent_version"], "2.0.5")
+        self.assertEqual(self.last_report()["json"]["agent_version"], "2.0.6")
         self.assertEqual(out["update"]["result"], "none")
         self.assertEqual(HUB.gets, [])
 
@@ -731,7 +731,7 @@ class TestSelfUpdate(OnceBase):
         self.assertEqual(c.rb(os.path.join(home, "agent.ps1")), old)
         self.assertFalse(os.path.exists(os.path.join(home, "agent.ps1.prev")))
         st = c.read_json(os.path.join(home, "state.json"))
-        self.assertEqual(st["update_failed_version"], "2.0.5")
+        self.assertEqual(st["update_failed_version"], "2.0.6")
         # not downloaded again for 30 minutes
         HUB.gets.clear()
         out = self.once(base, home)
@@ -750,11 +750,11 @@ class TestSelfUpdate(OnceBase):
 
     def test_refuses_version_mismatch_and_non_ascii(self):
         base, home = self.home()
-        same = self.make_new_agent(version="2.0.4")
-        self.offer(same, version="2.0.5")
+        same = self.make_new_agent(version="2.0.5")
+        self.offer(same, version="2.0.6")
         out = self.once(base, home)
         self.assertEqual(out["update"]["result"], "refused")
-        self.assertIn("file says version 2.0.4", out["update"]["reason"])
+        self.assertIn("file says version 2.0.5", out["update"]["reason"])
         base2, home2 = self.home()
         utf = self.make_new_agent().replace(b"# updated copy", "# updated copy \u2713".encode("utf-8"))
         self.offer(utf)
@@ -764,7 +764,7 @@ class TestSelfUpdate(OnceBase):
 
     def test_not_newer_is_not_downloaded(self):
         base, home = self.home()
-        self.offer(self.make_new_agent(version="2.0.4"), version="2.0.4")
+        self.offer(self.make_new_agent(version="2.0.5"), version="2.0.5")
         out = self.once(base, home)
         self.assertEqual(out["update"]["result"], "none")
         HUB.report_reply["agent"]["version"] = "1.9.9"

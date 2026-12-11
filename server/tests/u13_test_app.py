@@ -112,7 +112,7 @@ class TestInstall(AppBase):
         self.assertEqual((out["result"], out["version"], out["error"], out["app"]), ("installed", "2.0.0", "", self.exe))
         self.assertEqual(c.rb(self.exe), c.rb(s.fake_app_exe()))
         mk = self.marker()
-        self.assertEqual((mk["version"], mk["sha256"], mk["by"]), ("2.0.0", o["sha256"], "agent 2.0.4"))
+        self.assertEqual((mk["version"], mk["sha256"], mk["by"]), ("2.0.0", o["sha256"], "agent 2.0.5"))
         for left in ("app.new", "app.old", "download.zip"):
             self.assertFalse(os.path.exists(os.path.join(self.root, left)), left)
         for d in (self.desk, self.progs):

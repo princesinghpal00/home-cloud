@@ -73,7 +73,7 @@ param(
 )
 
 # The hub (hub.py init) reads the version from this exact line.
-$script:AgentVersion = '2.0.4'
+$script:AgentVersion = '2.0.5'
 
 # ------------------------------------------------------------------------------------------------ constants
 $script:HcSecretPattern = '(?i)apikey|api-key|password|token|secret'
@@ -3631,11 +3631,37 @@ function Invoke-HcPutBackOnce {
     }
 }
 
+function Add-HcCloudShortcutOnce {
+    <#
+        2.0.5 (2026-12-11, the owner looked for the Cloud folder on the Desktop): one Desktop shortcut named like the
+        files folder ("Cloud") that opens it, made once (marker file in the agent folder) - if the owner deletes it, it
+        does not come back. The folder itself never moves onto the Desktop (the Desktop is synced and in OneDrive).
+    #>
+    param($Cfg)
+    if ($env:HUB_STAGING -eq '1' -and -not $env:HOMECLOUD_TEST_PUTBACK) { return }
+    $cl = $script:Hc.cloud
+    if ($cl['cloudlnk_done']) { return }
+    $marker = Join-Path $script:HcPaths.Home 'cloud-shortcut-20261211.done'
+    if ([System.IO.File]::Exists($marker)) { $cl['cloudlnk_done'] = $true; return }
+    $fp = [string]$Cfg.folder_paths['files']
+    $desk = Get-HcDesktopDir
+    if (-not $fp -or -not [System.IO.Directory]::Exists($fp) -or -not $desk -or -not [System.IO.Directory]::Exists($desk)) { return }
+    $name = [System.IO.Path]::GetFileName($fp.TrimEnd('\'))
+    $lnk = Join-Path $desk ($name + '.lnk')
+    if (-not (Test-HcPathExists $lnk) -and -not (Test-HcPathExists (Join-Path $desk $name))) {
+        [void](Set-HcShortcut -Path $lnk -Target $fp -Description 'Your Home Cloud files folder')
+        Write-HcLog ('Desktop shortcut "{0}" made (opens {1})' -f $name, $fp)
+    }
+    [System.IO.File]::WriteAllText($marker, [string](Get-HcNow))
+    $cl['cloudlnk_done'] = $true
+}
+
 function Invoke-HcKeepPass {
     <# every 5 s: layout / migration of each linked folder, then auto-keep and the watch on cached files #>
     param($Cfg, [switch]$NoHub)
     if ($script:Hc.v1_layout) { return }      # an older agent without keep lists is about to take over
     [void](Invoke-HcSafely 'put back' { Invoke-HcPutBackOnce -Cfg $Cfg })
+    [void](Invoke-HcSafely 'cloud shortcut' { Add-HcCloudShortcutOnce -Cfg $Cfg })
     $cl = $script:Hc.cloud
     foreach ($f in (Get-HcKeepFolderList $Cfg)) {
         $lay = Invoke-HcSafely ('keep layout ' + $f.kind) { Update-HcFolderLayout -Cfg $Cfg -Folder $f -NoHub:$NoHub }
