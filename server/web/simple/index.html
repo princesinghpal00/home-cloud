@@ -38,7 +38,10 @@
     <div class="chat">
       <div class="chat-head">
         <span class="chat-title"><span class="spark" aria-hidden="true">&#10035;</span> Claude</span>
-        <button type="button" id="newChat" class="small">New chat</button>
+        <span class="chat-head-tools">
+          <select id="pastChats" title="Past chats (all of them are kept)"><option value="">Past chats...</option></select>
+          <button type="button" id="newChat" class="small">New chat</button>
+        </span>
       </div>
       <div id="chatLog" class="chat-log" aria-live="polite"></div>
       <form id="chatForm" class="chat-form" autocomplete="off">

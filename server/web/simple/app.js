@@ -420,6 +420,12 @@
               .then(function () { btn.disabled = false; });
           } }, a.label || 'OK'));
       });
+      // the owner (2026-12-11): an issue with no choice of its own gets "Talk to Claude", which opens a chat that
+      // explains the problem and the options (one chat per issue, kept with the other past chats)
+      if (!acts.childNodes.length) {
+        acts.appendChild(h('button', { type: 'button', class: 'primary', onclick: function () { talkAbout(n); } },
+          h('span', { class: 'spark', text: '✳ ' }), 'Talk to Claude'));
+      }
       box.appendChild(h('li', { class: n.level === 'red' ? 'red' : '' },
         h('div', { class: 'need-title', text: n.title }),
         n.text ? h('div', { class: 'need-text', text: n.text }) : null,
@@ -491,7 +497,7 @@
   var C = { session: LS.getItem('hc.claude.session') || null, after: 0, gen: 0, running: false, turns: {}, started: false };
 
   function chatOpened() {
-    if (!C.started) { C.started = true; startChat(); }
+    if (!C.started) { C.started = true; startChat(); loadPastChats(); }
     setTimeout(function () { $('chatInput').focus(); }, 0);
   }
   function startChat() {
@@ -613,31 +619,74 @@
     });
   }
 
+  // past chats: every chat stays on the server (only a delete removes one); this list switches between them
+  function loadPastChats() {
+    api('GET', '/api/assistant/sessions').then(function (d) {
+      var sel = $('pastChats');
+      clear(sel);
+      sel.appendChild(h('option', { value: '', text: 'Past chats...' }));
+      (d.sessions || []).forEach(function (s) {
+        var when = s.updated ? new Date(s.updated * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
+        var o = h('option', { value: s.id, text: (s.title || 'Conversation') + (when ? '  -  ' + when : '') });
+        if (s.id === C.session) o.selected = true;
+        sel.appendChild(o);
+      });
+    }).catch(function () { /* the list is a convenience */ });
+  }
+  function switchChat(sid) {
+    C.session = sid || null;
+    if (C.session) { try { LS.setItem('hc.claude.session', C.session); } catch (e) { /* ignore */ } }
+    else LS.removeItem('hc.claude.session');
+    C.started = true;
+    C.gen++;
+    setRunning(false);
+    startChat();
+    loadPastChats();
+  }
+  $('pastChats').addEventListener('change', function (e) { if (e.target.value) switchChat(e.target.value); });
+
+  // "Talk to Claude" on an issue: reopen that issue's chat, or start one that explains it
+  function talkAbout(n) {
+    openPageTab('claude');
+    var map = loadJSON('hc.needChats', {});
+    if (map[n.key]) { switchChat(map[n.key]); return; }
+    switchChat(null);
+    var text = 'This came up under "Needs your input" in my Home Cloud app:\n\n' + n.title + (n.text ? '\n' + n.text : '') +
+      '\n\nLook into it first, then explain in plain words what it is and why it happened, and list my options ' +
+      '(with the one you recommend). Do not change anything until I pick one.';
+    sendText(text, 'Problem: ' + n.title, function (sid) { map[n.key] = sid; saveJSON('hc.needChats', map); });
+  }
+
   function sendChat() {
     var input = $('chatInput');
     var text = input.value.trim();
     if (!text) return;
     input.value = '';
     autoGrow();
+    sendText(text, null, null, input);
+  }
+  function sendText(text, title, onSession, input) {
     var log = $('chatLog');
     var empty = log.querySelector('.chat-empty');
     if (empty) empty.remove();
     log.appendChild(h('div', { class: 'msg-user pending', text: text }));
     scrollChat(true);
     var body = { session: C.session, text: text, origin: 'owner' };
-    if (!C.session) body.title = text.slice(0, 60);
+    if (!C.session) body.title = (title || text).slice(0, 60);
     $('sendBtn').disabled = true;
     api('POST', '/api/assistant/send', body).then(function (r) {
       if (!C.session || C.session !== r.session) {
         C.session = r.session;
         try { LS.setItem('hc.claude.session', r.session); } catch (e) { /* ignore */ }
         pollChat(++C.gen);
+        loadPastChats();
       }
+      if (onSession) onSession(r.session);
       setRunning(true);
     }, function (e) {
       var pend = log.querySelector('.msg-user.pending');
       if (pend) pend.remove();
-      input.value = text;
+      if (input) input.value = text;
       log.appendChild(h('div', { class: 'chat-err', text: 'Not sent: ' + e.message }));
     }).then(function () { $('sendBtn').disabled = false; });
   }
@@ -665,6 +714,7 @@
     C.turns = {};
     C.after = 0;
     emptyChat();
+    loadPastChats();
     $('chatInput').focus();
   });
 
