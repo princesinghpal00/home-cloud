@@ -116,17 +116,17 @@ class TestLoop(LoopBase):
     def test_self_update_restarts_the_new_copy(self):
         base, home = self.make("upd")
         old = c.rb(os.path.join(home, "agent.ps1"))
-        new = old.replace(b"$script:AgentVersion = '2.0.10'", b"$script:AgentVersion = '2.0.11'")
+        new = old.replace(b"$script:AgentVersion = '2.0.11'", b"$script:AgentVersion = '2.0.12'")
         self.assertNotEqual(new, old)
         HUB.agent_ps1 = new
         sha = hashlib.sha256(new).hexdigest().upper()
-        HUB.report_reply = {"ok": True, "open_questions": 0, "agent": {"version": "2.0.11", "sha256": sha}}
+        HUB.report_reply = {"ok": True, "open_questions": 0, "agent": {"version": "2.0.12", "sha256": sha}}
         p1 = self.start_agent(base, home)
         rc = p1.wait(60)
         self.assertEqual(rc, 0)
         self.assertEqual(c.rb(os.path.join(home, "agent.ps1")), new)
         self.assertEqual(c.rb(os.path.join(home, "agent.ps1.prev")), old)
-        got = c.wait_until(lambda: [r for r in HUB.reports if r["json"]["agent_version"] == "2.0.11"], 40)
+        got = c.wait_until(lambda: [r for r in HUB.reports if r["json"]["agent_version"] == "2.0.12"], 40)
         self.assertTrue(got, "the updated copy did not report")
         st = c.wait_until(lambda: (self.state(home) or {}).get("pid") not in (None, 0, p1.pid) and self.state(home), 20)
         self.assertTrue(st)
@@ -134,9 +134,9 @@ class TestLoop(LoopBase):
         procs = c.processes_matching(home)
         self.assertTrue(any(p[0] == new_pid and p[1].lower() == "powershell.exe" for p in procs), procs)
         log = c.rt(os.path.join(home, "agent.log"))
-        self.assertIn("Agent updated to 2.0.11 (previous copy kept as agent.ps1.prev)", log)
+        self.assertIn("Agent updated to 2.0.12 (previous copy kept as agent.ps1.prev)", log)
         self.assertIn("Started the updated agent", log)
-        self.assertIn("Home Cloud agent 2.0.11 starting", log)
+        self.assertIn("Home Cloud agent 2.0.12 starting", log)
         self.assertEqual(self.stop_via_file(home, pid=new_pid), 0)
 
     def test_progress_rate_eta_and_upload_finished(self):

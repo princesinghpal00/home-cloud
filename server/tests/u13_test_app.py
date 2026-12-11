@@ -112,11 +112,12 @@ class TestInstall(AppBase):
         self.assertEqual((out["result"], out["version"], out["error"], out["app"]), ("installed", "2.0.0", "", self.exe))
         self.assertEqual(c.rb(self.exe), c.rb(s.fake_app_exe()))
         mk = self.marker()
-        self.assertEqual((mk["version"], mk["sha256"], mk["by"]), ("2.0.0", o["sha256"], "agent 2.0.10"))
+        self.assertEqual((mk["version"], mk["sha256"], mk["by"]), ("2.0.0", o["sha256"], "agent 2.0.11"))
         for left in ("app.new", "app.old", "download.zip"):
             self.assertFalse(os.path.exists(os.path.join(self.root, left)), left)
-        for d in (self.desk, self.progs):
+        for d in (os.path.join(self.desk, "HOME CLOUD DESKTOP"), self.progs):     # 2.0.11: the Desktop folder
             self.assertEqual(self.lnk(os.path.join(d, "Home Cloud.lnk")), self.exe + "|--hub " + self.cfg["hub"])
+        self.assertFalse(os.path.exists(os.path.join(self.desk, "Home Cloud.lnk")))
         self.assertFalse(os.path.exists(os.path.join(self.desk, "Home Cloud.url")))
         self.assertTrue(os.path.exists(os.path.join(self.desk, "Other.url")))
         self.assertEqual(self.started(), ["start-app|%s|--hub %s" % (self.exe, self.cfg["hub"])])   # opened once
@@ -135,7 +136,7 @@ class TestInstall(AppBase):
         self.offer("2.0.0")
         rc, out = self.install_app()
         self.assertEqual(out["result"], "installed")
-        self.assertFalse(os.path.exists(os.path.join(self.desk, "Home Cloud.lnk")))
+        self.assertFalse(os.path.exists(os.path.join(self.desk, "HOME CLOUD DESKTOP")))
         self.assertFalse(os.path.exists(os.path.join(self.progs, "Home Cloud.lnk")))
 
     def test_damaged_download_and_no_package_change_nothing(self):

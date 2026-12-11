@@ -30,7 +30,7 @@ Assert-That (Test-Path -LiteralPath $p.Exe) 'Home Cloud.exe in place'
 Assert-That ((Get-Content -LiteralPath $p.Marker -Raw) -match $Sha.Substring(0, 8)) 'installed.json has the sha'
 Assert-That (-not (Test-Path -LiteralPath $p.New) -and -not (Test-Path -LiteralPath $p.Old) -and -not (Test-Path -LiteralPath $p.Zip)) 'no leftovers'
 $sh = New-Object -ComObject WScript.Shell
-foreach ($d in 'desk', 'progs') {
+foreach ($d in 'desk\HOME CLOUD DESKTOP', 'progs') {
     $l = $sh.CreateShortcut((Join-Path $T "$d\Home Cloud.lnk"))
     Assert-That ($l.TargetPath -eq $p.Exe -and $l.Arguments -eq "--hub $want") "$d shortcut -> app --hub $want"
 }

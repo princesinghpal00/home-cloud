@@ -188,15 +188,27 @@ function Remove-HlShortcuts {
     if (-not $AppRoot) { $AppRoot = Get-HlAppRoot }
     $appDir = Join-Path $AppRoot 'app'
     $out = @()
+    # agent 2.0.11: the Desktop folder "HOME CLOUD DESKTOP" holds the app and the files folder shortcut; it goes too
+    # when nothing else is left in it
+    $deskDir = Join-Path (Get-HlDesktop) 'HOME CLOUD DESKTOP'
     $list = @(@{ path = (Join-Path (Get-HlPrograms) 'Home Cloud.lnk'); under = $appDir },
-              @{ path = (Join-Path (Get-HlDesktop) 'Home Cloud.lnk'); under = $appDir })
-    if ($FilesRoot) { $list += @{ path = (Join-Path (Get-HlDesktop) 'Home Cloud Files.lnk'); under = $FilesRoot } }
+              @{ path = (Join-Path (Get-HlDesktop) 'Home Cloud.lnk'); under = $appDir },
+              @{ path = (Join-Path $deskDir 'Home Cloud.lnk'); under = $appDir })
+    if ($FilesRoot) {
+        $fname = [System.IO.Path]::GetFileName($FilesRoot.TrimEnd('\'))
+        if ($fname -ieq 'Home Cloud') { $fname = 'Home Cloud Files' }
+        $list += @{ path = (Join-Path (Get-HlDesktop) 'Home Cloud Files.lnk'); under = $FilesRoot }
+        if ($fname) { $list += @{ path = (Join-Path $deskDir ($fname + '.lnk')); under = $FilesRoot } }
+    }
     foreach ($s in $list) {
         if (-not [System.IO.File]::Exists($s.path)) { continue }
         $t = Get-HlLnkTarget $s.path
         if (Test-HlUnder $t $s.under) {
             try { [System.IO.File]::Delete($s.path); $out += $s.path } catch { }
         }
+    }
+    if ([System.IO.Directory]::Exists($deskDir) -and @([System.IO.Directory]::GetFileSystemEntries($deskDir)).Count -eq 0) {
+        try { [System.IO.Directory]::Delete($deskDir); $out += $deskDir } catch { }
     }
     return , $out
 }

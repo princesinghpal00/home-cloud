@@ -73,7 +73,7 @@ param(
 )
 
 # The hub (hub.py init) reads the version from this exact line.
-$script:AgentVersion = '2.0.10'
+$script:AgentVersion = '2.0.11'
 
 # ------------------------------------------------------------------------------------------------ constants
 $script:HcSecretPattern = '(?i)apikey|api-key|password|token|secret'
@@ -110,6 +110,7 @@ $script:HcAppCheckS = 600              # 1.0.1: look this often whether the Home
 $script:HcAppFirstCheckS = 30          # ... the first look this long after the agent starts
 $script:HcAppStatus = ''               # the last result, sent in the report as "app"
 $script:HcAppShortcutDirs = $null      # tests: folders for the shortcuts instead of the Desktop and the Start menu
+$script:HcDeskFolderName = 'HOME CLOUD DESKTOP'   # 2.0.11: the Desktop folder with the app and the files folder shortcut
 $script:HcAppNoStart = $false          # tests: never open the app after the first install
 # v2 cloud drive (addendum v2 H12, H13, H14.6, H19)
 $script:HcKeepFolders = @('apps', 'files')               # the linked folders with a per-PC keep list (H12.2)
@@ -3888,29 +3889,49 @@ function Update-HcFolderGuard {
     }
 }
 
-function Add-HcCloudShortcutOnce {
+function Update-HcDesktopFolder {
     <#
-        2.0.5 (2026-12-11, the owner looked for the Cloud folder on the Desktop): one Desktop shortcut named like the
-        files folder ("Cloud") that opens it, made once (marker file in the agent folder) - if the owner deletes it, it
-        does not come back. The folder itself never moves onto the Desktop (the Desktop is synced and in OneDrive).
+        2.0.11 (2026-12-11, the owner): by default the Desktop has one folder "HOME CLOUD DESKTOP" with the Home Cloud app
+        (Set-HcAppShortcuts puts "Home Cloud.lnk" there) and a shortcut to the connected files folder ("Cloud.lnk"). Kept
+        there: checked every 10 minutes and made again when missing. The files folder itself never moves onto the
+        Desktop (the Desktop can be synced and in OneDrive); only shortcuts go there (*.lnk is never synced). The 2.0.5
+        Desktop "Cloud.lnk" moves into the folder. None when client.json says "shortcuts": false.
     #>
     param($Cfg)
     if ($env:HUB_STAGING -eq '1' -and -not $env:HOMECLOUD_TEST_PUTBACK) { return }
+    if (-not (Test-HcShortcutsAllowed)) { return }
     $cl = $script:Hc.cloud
-    if ($cl['cloudlnk_done']) { return }
-    $marker = Join-Path $script:HcPaths.Home 'cloud-shortcut-20261211.done'
-    if ([System.IO.File]::Exists($marker)) { $cl['cloudlnk_done'] = $true; return }
+    $now = Get-HcMonoSeconds
+    if ($null -ne $cl['deskdir_next'] -and $now -lt [double]$cl['deskdir_next']) { return }
+    $cl['deskdir_next'] = $now + 600
     $fp = [string]$Cfg.folder_paths['files']
     $desk = Get-HcDesktopDir
     if (-not $fp -or -not [System.IO.Directory]::Exists($fp) -or -not $desk -or -not [System.IO.Directory]::Exists($desk)) { return }
-    $name = [System.IO.Path]::GetFileName($fp.TrimEnd('\'))
-    $lnk = Join-Path $desk ($name + '.lnk')
-    if (-not (Test-HcPathExists $lnk) -and -not (Test-HcPathExists (Join-Path $desk $name))) {
-        [void](Set-HcShortcut -Path $lnk -Target $fp -Description 'Your Home Cloud files folder')
-        Write-HcLog ('Desktop shortcut "{0}" made (opens {1})' -f $name, $fp)
+    $dir = Join-Path $desk $script:HcDeskFolderName
+    if (-not [System.IO.Directory]::Exists($dir)) {
+        [void][System.IO.Directory]::CreateDirectory($dir)
+        Write-HcLog ('Desktop folder "{0}" made (the Home Cloud app and the files folder)' -f $script:HcDeskFolderName)
     }
-    [System.IO.File]::WriteAllText($marker, [string](Get-HcNow))
-    $cl['cloudlnk_done'] = $true
+    $name = [System.IO.Path]::GetFileName($fp.TrimEnd('\'))
+    if ($name -ieq 'Home Cloud') { $name = 'Home Cloud Files' }     # never the app's own shortcut name
+    if (Set-HcShortcut -Path (Join-Path $dir ($name + '.lnk')) -Target $fp -Description 'Your Home Cloud files folder') {
+        Write-HcLog ('Shortcut "{0}" made in the Desktop folder "{1}" (opens {2})' -f $name, $script:HcDeskFolderName, $fp)
+    }
+    $old = Join-Path $desk ($name + '.lnk')
+    if ([System.IO.File]::Exists($old)) {
+        $sh = $null
+        try {
+            $sh = New-Object -ComObject WScript.Shell
+            if (Test-HcSamePath ([string]$sh.CreateShortcut($old).TargetPath) $fp) {
+                [System.IO.File]::Delete($old)
+                Write-HcLog ('Desktop shortcut "{0}" moved into "{1}"' -f $name, $script:HcDeskFolderName)
+            }
+        } catch { } finally { if ($sh) { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($sh) } }
+    }
+    $p = Get-HcAppPaths
+    if ([System.IO.File]::Exists($p.Exe)) {
+        Set-HcAppShortcuts -Exe $p.Exe -Hub (Get-HcAppHubUrl $Cfg) -WorkDir $p.App -OwnHub ([string]$Cfg.hub)
+    }
 }
 
 function Invoke-HcKeepPass {
@@ -3919,7 +3940,7 @@ function Invoke-HcKeepPass {
     if ($script:Hc.v1_layout) { return }      # an older agent without keep lists is about to take over
     [void](Invoke-HcSafely 'put back' { Invoke-HcPutBackOnce -Cfg $Cfg })
     [void](Invoke-HcSafely 'duplicate zip' { Remove-HcDuplicateZipOnce -Cfg $Cfg })
-    [void](Invoke-HcSafely 'cloud shortcut' { Add-HcCloudShortcutOnce -Cfg $Cfg })
+    [void](Invoke-HcSafely 'desktop folder' { Update-HcDesktopFolder -Cfg $Cfg })
     [void](Invoke-HcSafely 'index check' { Test-HcFilesAgainstIndexOnce -Cfg $Cfg })
     [void](Invoke-HcSafely 'folder guard' { Update-HcFolderGuard -Cfg $Cfg })
     $cl = $script:Hc.cloud
@@ -5568,8 +5589,24 @@ function Set-HcAppShortcuts {
     }
     if (-not $dirs) { $dirs = @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs')) }
     $args0 = '--hub ' + $Hub
+    # 2.0.11: the Desktop one goes in the Desktop folder "HOME CLOUD DESKTOP" (the first folder is the Desktop)
+    $deskRoot = [string]@($dirs)[0]
+    $deskDir = ''
+    if ($deskRoot -and [System.IO.Directory]::Exists($deskRoot)) {
+        $deskDir = Join-Path $deskRoot $script:HcDeskFolderName
+        if (-not [System.IO.Directory]::Exists($deskDir)) { [void][System.IO.Directory]::CreateDirectory($deskDir) }
+    }
+    $dirs = @(@($deskDir) + @(@($dirs) | Select-Object -Skip 1))
     $sh = New-Object -ComObject WScript.Shell
     try {
+        # the Desktop "Home Cloud.lnk" of 2.0.10 and older moves into the folder (only when it opens this app)
+        if ($deskDir) {
+            $oldLnk = Join-Path $deskRoot 'Home Cloud.lnk'
+            if ([System.IO.File]::Exists($oldLnk) -and (Test-HcSamePath ([string]$sh.CreateShortcut($oldLnk).TargetPath) $Exe)) {
+                [System.IO.File]::Delete($oldLnk)
+                Write-HcLog ('App shortcut moved into the Desktop folder ' + $script:HcDeskFolderName)
+            }
+        }
         foreach ($dir in $dirs) {
             if (-not $dir -or -not [System.IO.Directory]::Exists($dir)) { continue }
             $p = Join-Path $dir 'Home Cloud.lnk'
@@ -5587,7 +5624,7 @@ function Set-HcAppShortcuts {
         try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($sh) } catch { }
     }
     try {
-        $url = Join-Path ([string]@($dirs)[0]) 'Home Cloud.url'
+        $url = Join-Path $deskRoot 'Home Cloud.url'
         if ([System.IO.File]::Exists($url) -and [System.IO.File]::Exists($Exe)) {
             $text = [System.IO.File]::ReadAllText($url)
             $own = ($text -match '(?im)^URL=https?://[^/\s]+:8790/')

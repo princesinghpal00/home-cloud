@@ -233,10 +233,19 @@ class TestLeave(unittest.TestCase):
         make_lnk(base, os.path.join(progs, "Home Cloud.lnk"), appexe)
         make_lnk(base, os.path.join(desk, "Home Cloud.lnk"), r"C:\Windows\notepad.exe")      # not ours: stays
         make_lnk(base, os.path.join(desk, "Home Cloud Files.lnk"), p["files"])
+        hcd = os.path.join(desk, "HOME CLOUD DESKTOP")                     # agent 2.0.11: the Desktop folder
+        c.ensure_dir(hcd)
+        make_lnk(base, os.path.join(hcd, "Home Cloud.lnk"), appexe)
+        fname = os.path.basename(p["files"].rstrip("\\"))
+        fl = os.path.join(hcd, ("Home Cloud Files" if fname.lower() == "home cloud" else fname) + ".lnk")
+        make_lnk(base, fl, p["files"])
         out = self.run_leave(base, "$r = Remove-HlShortcuts -Dir '%s' -FilesRoot '%s'\n"
                                    "foreach ($x in $r) { [Console]::Out.WriteLine($x) }" % (home, p["files"]))
-        self.assertEqual(sorted(out), sorted([os.path.join(progs, "Home Cloud.lnk"), os.path.join(desk, "Home Cloud Files.lnk")]))
+        self.maxDiff = None
+        self.assertEqual(sorted(out), sorted([os.path.join(progs, "Home Cloud.lnk"), os.path.join(desk, "Home Cloud Files.lnk"),
+                                              os.path.join(hcd, "Home Cloud.lnk"), fl, hcd]))
         self.assertTrue(os.path.exists(os.path.join(desk, "Home Cloud.lnk")))
+        self.assertFalse(os.path.exists(hcd))
 
     def test_app_is_closed_only_while_hidden(self):
         base, home, cfg, p = s.make_home("leave app")
