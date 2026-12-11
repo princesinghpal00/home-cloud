@@ -70,7 +70,7 @@ class TestBridge(BridgeBase):
         r = {cid: s.cmd_result(self.home, cid) for cid in ("c-ping", "c-pause", "c-resume", "c-keep", "c-queue",
                                                              "c-reveal", "c-status", "c-fly", "c-old", "c-bad", "c-badaction")}
         self.assertTrue(r["c-ping"]["ok"])
-        self.assertEqual(r["c-ping"]["data"]["agent_version"], "2.0.6")
+        self.assertEqual(r["c-ping"]["data"]["agent_version"], "2.0.9")
         self.assertTrue(r["c-pause"]["ok"])
         self.assertTrue(r["c-resume"]["ok"])
         self.assertEqual([x["query"] for x in ST.calls("POST", "/rest/system/pause")], [{"device": c.SERVER_ID}])
@@ -102,7 +102,7 @@ class TestBridge(BridgeBase):
                   "server_connected", "hub", "open_questions", "progress", "notifications", "folders", "keep", "queue",
                   "cloud"):
             self.assertIn(k, st)
-        self.assertEqual(st["agent_version"], "2.0.6")
+        self.assertEqual(st["agent_version"], "2.0.9")
         self.assertEqual(st["state"], "idle")
         self.assertTrue(st["server_connected"])
         self.assertLess(abs(st["at"] - time.time()), 120)

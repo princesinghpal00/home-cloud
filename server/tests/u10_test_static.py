@@ -52,13 +52,20 @@ class TestStatic(unittest.TestCase):
         self.assertTrue(data.endswith(b"\r\n"))
         text = data.decode("ascii")
         m = re.findall(r"(?m)^\$script:AgentVersion\s*=\s*'([0-9.]+)'", text)
-        self.assertEqual(m, ["2.0.6"])   # v2 (U13): the cloud-drive agent
+        self.assertEqual(m, ["2.0.9"])   # v2 (U13): the cloud-drive agent
 
     def test_agent_ps1_has_no_dangerous_constructs(self):
         text = c.rb(c.AGENT_PS1).decode("ascii")
         # the money-8 section (and its documented staging hook) is checked on its own below
         rest = text.replace(money8_section(text), "")
         rest = "\n".join(l for l in rest.splitlines() if "HOMECLOUD_TEST_STARTUP" not in l)
+        # 2.0.7: the folder guard's one P/Invoke (kernel32 CreateFileW, nothing else) is the only compiled code allowed
+        guard_cs = re.search(r"\$script:HcGuardCs = @'\r?\n(.*?)\r?\n'@", text, re.S)
+        self.assertIsNotNone(guard_cs)
+        self.assertEqual(re.findall(r"extern\s+\S+\s+(\w+)\(", guard_cs.group(1)), ["CreateFileW"])
+        self.assertEqual(re.findall(r"DllImport\(\"([^\"]+)\"", guard_cs.group(1)), ["kernel32.dll"])
+        self.assertEqual(text.count("Add-Type -TypeDefinition"), 1)
+        rest = rest.replace("Add-Type -TypeDefinition $script:HcGuardCs", "")
         code = code_lines(rest)
         for bad in ("Invoke-Expression", "iex ", "-EncodedCommand", "DownloadString", "Add-Type -TypeDefinition",
                     "Remove-Item", "Set-ItemProperty", "New-ItemProperty", "schtasks", "Register-ScheduledTask",

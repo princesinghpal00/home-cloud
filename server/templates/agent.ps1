@@ -73,7 +73,7 @@ param(
 )
 
 # The hub (hub.py init) reads the version from this exact line.
-$script:AgentVersion = '2.0.6'
+$script:AgentVersion = '2.0.9'
 
 # ------------------------------------------------------------------------------------------------ constants
 $script:HcSecretPattern = '(?i)apikey|api-key|password|token|secret'
@@ -2433,14 +2433,14 @@ function Get-HcCloudFindLines {
         if (-not $root -or -not [System.IO.Directory]::Exists($root)) { continue }
         $out.Add(('-- {0}' -f $root))
         foreach ($e in @(Get-ChildItem -LiteralPath $root -Force -ErrorAction SilentlyContinue)) {
-            $out.Add((& $fmtEntry $e (($root -eq $fp) -or $names.ContainsKey($e.Name))))
+            $out.Add((& $fmtEntry $e (($root -ne $fp) -and $names.ContainsKey($e.Name))))      # 2.0.9: no sizes inside the files folder (too slow for a 60 s diag)
         }
     }
     if ($prof -and [System.IO.Directory]::Exists($prof)) {
         $out.Add(('-- {0} (entries named like the files folder or its entries, two levels)' -f $prof))
         foreach ($e in @(Get-ChildItem -LiteralPath $prof -Force -Directory -ErrorAction SilentlyContinue)) {
             if ($e.Name -eq 'AppData') { continue }
-            if ($names.ContainsKey($e.Name) -or $e.Name -like 'Cloud*') { $out.Add((& $fmtEntry $e $true)) }
+            if ($names.ContainsKey($e.Name) -or $e.Name -like 'Cloud*') { $out.Add((& $fmtEntry $e ($e.FullName -ne $fp))) }
             if ($e.FullName -eq $fp -or $e.FullName -eq $desk) { continue }
             foreach ($e2 in @(Get-ChildItem -LiteralPath $e.FullName -Force -ErrorAction SilentlyContinue)) {
                 if ($e2.FullName -eq $desk -or $e2.FullName -eq $fp) { continue }
@@ -2516,6 +2516,8 @@ function Invoke-HcAction {
                 $pong = ('pong from {0} ({1}), agent {2}, {3}' -f $cfg.name, $env:COMPUTERNAME,
                         $script:AgentVersion, [DateTimeOffset]::Now.ToString('yyyy-MM-dd HH:mm:ss zzz', [Globalization.CultureInfo]::InvariantCulture))
                 if ($script:Hc.cloud -and $script:Hc.cloud['verify_summary']) { $pong += "`n" + [string]$script:Hc.cloud['verify_summary'] }
+                $pong += "`nfolder guard (cannot be deleted, moved or renamed while Home Cloud runs): " + $(if ($script:HcGuard.Count) { (@($script:HcGuard.Keys) | Sort-Object) -join ' | ' } else { 'nothing' })
+                if ($script:HcGuardOff.Count) { $pong += "`nfolder guard let go for now: " + ((@($script:HcGuardOff.Keys) | Sort-Object) -join ' | ') }
                 return @{ ok = $true; output = $pong }
             }
             'diag' { return @{ ok = $true; output = (Get-HcDiagText $cfg) } }
@@ -3733,6 +3735,109 @@ function Test-HcFilesAgainstIndexOnce {
     $cl['verify_done'] = $true
 }
 
+# ------------------------------------------------------------------------------------------------ 2.0.7: folder guard
+
+$script:HcGuardCs = @'
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class HcGuardNative {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
+}
+'@
+$script:HcGuard = @{}         # guarded path -> open directory handle
+$script:HcGuardOff = @{}      # path -> mono seconds until which it is not guarded (Syncthing or the agent must change it)
+
+function Add-HcGuard {
+    <# opens the directory (list access, shared for reading and writing but NOT for delete): while the handle is open,
+       Windows refuses to delete, move or rename that folder ("open in another program"); its contents stay free #>
+    param([string]$Path)
+    if (-not ('HcGuardNative' -as [type])) { Add-Type -TypeDefinition $script:HcGuardCs }
+    $lp = $Path
+    if (-not $lp.StartsWith('\\?\')) { $lp = '\\?\' + $lp }
+    $h = [HcGuardNative]::CreateFileW($lp, [uint32]0x81, [uint32]0x3, [IntPtr]::Zero, [uint32]3, [uint32]0x02000000, [IntPtr]::Zero)
+    if ($h.IsInvalid) {
+        $e = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        $h.Dispose()
+        Write-HcLogLimited ('guard:' + $Path) ('Could not protect {0} (Windows error {1})' -f $Path, $e)
+        return $false
+    }
+    $script:HcGuard[$Path] = $h
+    return $true
+}
+
+function Remove-HcGuard {
+    param([string]$Path)
+    $h = $script:HcGuard[$Path]
+    if ($null -ne $h) { try { $h.Dispose() } catch { } }
+    $script:HcGuard.Remove($Path)
+}
+
+function Suspend-HcGuard {
+    <# the agent itself is about to move / delete this path (free up space, re-point): no guard on it or below it for
+       10 minutes #>
+    param([string]$Path, [double]$Seconds = 600)
+    if (-not $Path) { return }
+    $full = $Path.TrimEnd('\')
+    foreach ($p in @($script:HcGuard.Keys)) {
+        if ([string]::Equals($p, $full, [StringComparison]::OrdinalIgnoreCase) -or $p.StartsWith($full + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            Remove-HcGuard $p
+            $script:HcGuardOff[$p] = (Get-HcMonoSeconds) + $Seconds
+        }
+    }
+    $script:HcGuardOff[$full] = (Get-HcMonoSeconds) + $Seconds
+}
+
+function Update-HcFolderGuard {
+    <#
+        2.0.7 (2026-12-11, the owner: "this folder can never be deleted unless the cloud app is uninstalled"): while the
+        agent runs, the files folder and every folder at its top level cannot be deleted, moved or renamed (Windows says
+        the folder is open in another program); files and everything deeper stay free to edit, add and delete. When the
+        agent stops (uninstall) the handles close. A top-level folder that Syncthing must delete or rename (a change
+        made in the cloud) is let go for 10 minutes when Syncthing reports it in use; the agent's own free-up and re-point
+        let go first (Suspend-HcGuard).
+    #>
+    param($Cfg)
+    if ($env:HUB_STAGING -eq '1' -and -not $env:HOMECLOUD_TEST_GUARD) { return }
+    $fp = [string]$Cfg.folder_paths['files']
+    if ($fp) { $fp = $fp.TrimEnd('\') }
+    $want = @{}
+    if ($fp -and [System.IO.Directory]::Exists((Join-Path $fp '.stfolder'))) {
+        $want[$fp] = $true
+        foreach ($d in [System.IO.Directory]::GetDirectories($fp)) {
+            if ([System.IO.Path]::GetFileName($d).StartsWith('.st')) { continue }      # Syncthing's own (.stfolder, .stversions)
+            $want[$d] = $true
+        }
+    }
+    $now = Get-HcMonoSeconds
+    foreach ($k in @($script:HcGuardOff.Keys)) { if ($now -ge [double]$script:HcGuardOff[$k]) { $script:HcGuardOff.Remove($k) } }
+    $snap = $script:Hc.snap
+    if ($fp -and $snap) {
+        foreach ($f in @($snap.folders)) {
+            if (-not $f -or [string]$f.id -ne 'files') { continue }
+            foreach ($fe in @($f.folder_errors)) {
+                if (-not $fe -or [string]$fe.error -notmatch 'used by another process|sharing violation|Access is denied') { continue }
+                $top = ([string]$fe.path -split '[\\/]')[0]
+                if ($top) {
+                    $tp = Join-Path $fp $top
+                    if ($script:HcGuard.ContainsKey($tp)) { Write-HcLog ('{0}: let go for 10 minutes so Syncthing can apply a change from the cloud' -f $tp) }
+                    $script:HcGuardOff[$tp] = $now + 600
+                }
+            }
+        }
+    }
+    foreach ($p in @($script:HcGuard.Keys)) { if (-not $want.ContainsKey($p) -or $script:HcGuardOff.ContainsKey($p)) { Remove-HcGuard $p } }
+    $added = 0
+    foreach ($p in @($want.Keys)) {
+        if ($script:HcGuard.ContainsKey($p) -or $script:HcGuardOff.ContainsKey($p)) { continue }
+        if (Add-HcGuard $p) { $added++ }
+    }
+    if ($added -gt 0) {
+        Write-HcLog ('Protected from delete / move / rename while Home Cloud runs: {0} and {1} folders at its top level' -f $fp, ($script:HcGuard.Count - 1))
+    }
+}
+
 function Add-HcCloudShortcutOnce {
     <#
         2.0.5 (2026-12-11, the owner looked for the Cloud folder on the Desktop): one Desktop shortcut named like the
@@ -3765,6 +3870,7 @@ function Invoke-HcKeepPass {
     [void](Invoke-HcSafely 'put back' { Invoke-HcPutBackOnce -Cfg $Cfg })
     [void](Invoke-HcSafely 'cloud shortcut' { Add-HcCloudShortcutOnce -Cfg $Cfg })
     [void](Invoke-HcSafely 'index check' { Test-HcFilesAgainstIndexOnce -Cfg $Cfg })
+    [void](Invoke-HcSafely 'folder guard' { Update-HcFolderGuard -Cfg $Cfg })
     $cl = $script:Hc.cloud
     foreach ($f in (Get-HcKeepFolderList $Cfg)) {
         $lay = Invoke-HcSafely ('keep layout ' + $f.kind) { Update-HcFolderLayout -Cfg $Cfg -Folder $f -NoHub:$NoHub }
@@ -3805,6 +3911,7 @@ function Move-HcToRecycleBin {
         (the real Recycle Bin is never used by tests; without the variable this throws, so nothing is removed).
     #>
     param([string]$Path)
+    Suspend-HcGuard $Path            # 2.0.7: the folder guard lets go of it first
     if ($env:HUB_STAGING -eq '1') {
         $bin = [string]$env:HOMECLOUD_TEST_RECYCLE
         if (-not $bin) { throw 'staging: HOMECLOUD_TEST_RECYCLE is not set (tests never use the real Recycle Bin)' }
@@ -4286,6 +4393,7 @@ function Move-HcFilesFolder {
     #>
     param($Cfg, [string]$From, [string]$To)
     $id = 'files'
+    Suspend-HcGuard $From            # 2.0.7: the folder guard lets go of the old folder first
     $p = Invoke-HcSt -Cfg $Cfg -Path ('/rest/config/folders/' + $id) -Method PATCH -BodyObject @{ paused = $true } -TimeoutMs 15000
     if (-not $p.ok) { return @{ ok = $false; error = 'Syncthing did not pause the folder: ' + $p.error } }
     $sw = [System.Diagnostics.Stopwatch]::StartNew()

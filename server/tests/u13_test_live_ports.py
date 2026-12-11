@@ -58,7 +58,7 @@ class TestLiveAgentTests(unittest.TestCase):
         self.assertEqual(len(HUB.rtbooks), 1)
         sent = HUB.rtbooks[0]
         self.assertEqual(sorted(sent["files"]), ["account.json", "drawings/eurusd.json", "mirror.json", "notes/day1.md"])
-        self.assertEqual(sent["body"]["agent_version"], "2.0.6")
+        self.assertEqual(sent["body"]["agent_version"], "2.0.9")
         self.assertEqual(sent["body"]["device_id"], c.OWN_ID)
         for data in sent["files"].values():
             self.assertNotIn(b"FAKE-NOT-SENT", data)
