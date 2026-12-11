@@ -301,7 +301,7 @@ Invoke-U10Check 'New-HcReport has exactly the H3 keys in order (+ the H11 blocks
     $c = Get-U10State (New-U10Snap)
     $r = New-HcReport -Cfg $U10Cfg -Snap (New-U10Snap) -Computed $c -Now 1765030500 -Since 1765030400 -DiskFree ([ordered]@{ 'C:' = 120.5 })
     $j = ConvertTo-HcJson $r
-    $expected = '{"device_id":"DEV-ID","name":"home-pc","computer":"HOME-PC","agent_version":"2.0.5","at":1765030500,' +
+    $expected = '{"device_id":"DEV-ID","name":"home-pc","computer":"HOME-PC","agent_version":"2.0.6","at":1765030500,' +
         '"state":"idle","detail":"All synced","since":1765030400,"syncthing":{"running":true,"version":"v2.1.7","uptime_s":10,' +
         '"server_connected":true},"folders":[{"id":"files","state":"idle","need_files":0,"need_bytes":0,"server_completion":100,' +
         '"pull_errors":0,"error":"","upload":{"need_items":0,"need_bytes":0,"need_deletes":0,"pct":100},' +
@@ -391,9 +391,9 @@ Invoke-U10Check 'keeper: disabled (-NoSyncthingStart) never starts' {
 Invoke-U10Check 'Test-HcAgentScript: sha256 + parse + version' {
     $bytes = [System.IO.File]::ReadAllBytes($AgentPath)
     $sha = Get-HcSha256Hex $bytes
-    $ok = Test-HcAgentScript -Bytes $bytes -ExpectedSha256 $sha.ToLowerInvariant() -ExpectedVersion '2.0.5'
+    $ok = Test-HcAgentScript -Bytes $bytes -ExpectedSha256 $sha.ToLowerInvariant() -ExpectedVersion '2.0.6'
     Assert-U10 $ok.ok ('good file refused: ' + $ok.reason)
-    Assert-U10Eq $ok.version '2.0.5' 'version'
+    Assert-U10Eq $ok.version '2.0.6' 'version'
     $bad = Test-HcAgentScript -Bytes $bytes -ExpectedSha256 ('0' * 64) -ExpectedVersion '1.0.0'
     Assert-U10 ((-not $bad.ok) -and $bad.reason.StartsWith('sha256 mismatch')) $bad.reason
     $noSha = Test-HcAgentScript -Bytes $bytes -ExpectedSha256 'abc' -ExpectedVersion '1.0.0'
@@ -408,13 +408,13 @@ Invoke-U10Check 'Test-HcAgentScript: sha256 + parse + version' {
     $r = Test-HcAgentScript -Bytes $utf -ExpectedSha256 (Get-HcSha256Hex $utf) -ExpectedVersion '1.0.0'
     Assert-U10 ((-not $r.ok) -and $r.reason.StartsWith('non-ASCII')) $r.reason
     $bom = [byte[]](@(0xEF, 0xBB, 0xBF) + $utf)
-    $r = Test-HcAgentScript -Bytes $bom -ExpectedSha256 (Get-HcSha256Hex $bom) -ExpectedVersion '2.0.5'
+    $r = Test-HcAgentScript -Bytes $bom -ExpectedSha256 (Get-HcSha256Hex $bom) -ExpectedVersion '2.0.6'
     Assert-U10 $r.ok ('UTF-8 with BOM should pass: ' + $r.reason)
 }
 
 Invoke-U10Check 'version line is readable by the hub regex' {
     $text = [System.IO.File]::ReadAllText($AgentPath)
-    Assert-U10Eq (Get-HcScriptVersion $text) '2.0.5' 'agent version'
+    Assert-U10Eq (Get-HcScriptVersion $text) '2.0.6' 'agent version'
     $m = [regex]::Matches($text, "(?m)^\`$script:AgentVersion\s*=\s*'([0-9.]+)'")
     Assert-U10Eq $m.Count 1 'exactly one version line'
 }

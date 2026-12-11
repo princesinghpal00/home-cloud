@@ -73,7 +73,7 @@ param(
 )
 
 # The hub (hub.py init) reads the version from this exact line.
-$script:AgentVersion = '2.0.5'
+$script:AgentVersion = '2.0.6'
 
 # ------------------------------------------------------------------------------------------------ constants
 $script:HcSecretPattern = '(?i)apikey|api-key|password|token|secret'
@@ -2513,8 +2513,10 @@ function Invoke-HcAction {
     try {
         switch -CaseSensitive ($name) {
             'ping' {
-                return @{ ok = $true; output = ('pong from {0} ({1}), agent {2}, {3}' -f $cfg.name, $env:COMPUTERNAME,
-                        $script:AgentVersion, [DateTimeOffset]::Now.ToString('yyyy-MM-dd HH:mm:ss zzz', [Globalization.CultureInfo]::InvariantCulture)) }
+                $pong = ('pong from {0} ({1}), agent {2}, {3}' -f $cfg.name, $env:COMPUTERNAME,
+                        $script:AgentVersion, [DateTimeOffset]::Now.ToString('yyyy-MM-dd HH:mm:ss zzz', [Globalization.CultureInfo]::InvariantCulture))
+                if ($script:Hc.cloud -and $script:Hc.cloud['verify_summary']) { $pong += "`n" + [string]$script:Hc.cloud['verify_summary'] }
+                return @{ ok = $true; output = $pong }
             }
             'diag' { return @{ ok = $true; output = (Get-HcDiagText $cfg) } }
             'rescan' {
@@ -3631,6 +3633,106 @@ function Invoke-HcPutBackOnce {
     }
 }
 
+function Convert-HcStTime {
+    <# Syncthing RFC 3339 time (up to 9 fractional digits) -> UTC DateTime, or $null #>
+    param([string]$S)
+    if (-not $S) { return $null }
+    try { return [DateTimeOffset]::Parse(($S -replace '(\.\d{7})\d+', '$1'), [Globalization.CultureInfo]::InvariantCulture).UtcDateTime } catch { return $null }
+}
+
+function Test-HcFilesAgainstIndexOnce {
+    <#
+        2.0.6 (2026-12-11, the owner asked whether the folders put back are the originals): once, every file that
+        Syncthing's index of the files folder lists (made before the folders were moved; the folder was stopped since)
+        is compared with the disk - there, same size, same modified time. Files created this evening show copies (a
+        moved file keeps its creation time). The Desktop's own "<entry>" folders of the same name are compared too.
+        Result: agent log + the ping answer. Read-only.
+    #>
+    param($Cfg)
+    if ($env:HUB_STAGING -eq '1' -and -not $env:HOMECLOUD_TEST_PUTBACK) { return }
+    $cl = $script:Hc.cloud
+    if ($cl['verify_done']) { return }
+    $marker = Join-Path $script:HcPaths.Home 'verify-20261211.done'
+    if ([System.IO.File]::Exists($marker)) {
+        try { $cl['verify_summary'] = [System.IO.File]::ReadAllText($marker) } catch { }
+        $cl['verify_done'] = $true; return
+    }
+    $now = Get-HcMonoSeconds
+    if ($null -ne $cl['verify_next'] -and $now -lt [double]$cl['verify_next']) { return }
+    $cl['verify_next'] = $now + 300
+    $fp = [string]$Cfg.folder_paths['files']
+    $fid = ''
+    foreach ($f in (Get-HcKeepFolderList $Cfg)) { if ($f.kind -eq 'files') { $fid = [string]$f.id } }
+    if (-not $fid -or -not $fp -or -not [System.IO.Directory]::Exists($fp)) { return }
+    $r = Invoke-HcHttp -Method 'GET' -Url ($Cfg.gui_base + '/rest/db/browse?folder=' + (Get-HcEsc $fid) + '&levels=-1') -Headers @{ 'X-API-Key' = $script:HcApiKey } -TimeoutMs 180000 -MaxBytes 268435456
+    if ($r.status -ne 200 -or -not $r.body) {
+        Write-HcLogLimited 'verify-index' ('Check against the sync index: the index could not be read ({0}); trying again in 5 minutes' -f $(if ($r.error) { $r.error } else { 'HTTP ' + $r.status }))
+        return
+    }
+    Add-Type -AssemblyName System.Web.Extensions
+    $ser = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+    $ser.MaxJsonLength = [int]::MaxValue
+    $ser.RecursionLimit = 1000
+    $tree = $ser.DeserializeObject($r.body)
+    $cut = (Get-Date).Date.AddHours(-5)          # from 19:00 yesterday
+    $sum = @{ exp = 0; ok = 0; missing = 0; size = 0; time = 0; err = 0; today = 0 }
+    $per = @{}
+    $ex = New-Object System.Collections.Generic.List[string]
+    $stack = New-Object System.Collections.Stack
+    foreach ($n in @($tree)) { $stack.Push([object[]]@($n, '')) }
+    while ($stack.Count -gt 0) {
+        $it = $stack.Pop(); $n = $it[0]; $pre = [string]$it[1]
+        $rel = [string]$n['name']
+        if ($pre) { $rel = $pre + '\' + $rel }
+        $kids = $null
+        if ($n.ContainsKey('children')) { $kids = $n['children'] }
+        $type = [string]$n['type']
+        if ($type -like '*DIRECTORY*' -or $null -ne $kids) { foreach ($k in @($kids)) { if ($null -ne $k) { $stack.Push([object[]]@($k, $rel)) } }; continue }
+        if ($type -like '*SYMLINK*') { continue }
+        $sum.exp++
+        $top = ($rel -split '\\', 2)[0]
+        if (-not $per.ContainsKey($top)) { $per[$top] = @{ exp = 0; ok = 0 } }
+        $per[$top].exp++
+        try {
+            $fi = New-Object System.IO.FileInfo((Join-Path $fp $rel))
+            if (-not $fi.Exists) { $sum.missing++; if ($ex.Count -lt 15) { $ex.Add('missing: ' + $rel) }; continue }
+            if ($fi.Length -ne [int64]$n['size']) { $sum.size++; if ($ex.Count -lt 15) { $ex.Add(('different size: {0} ({1} bytes now, {2} before)' -f $rel, $fi.Length, $n['size'])) }; continue }
+            $mt = Convert-HcStTime ([string]$n['modTime'])
+            if ($null -ne $mt -and [Math]::Abs(($fi.LastWriteTimeUtc - $mt).TotalSeconds) -gt 2) {
+                $sum.time++; if ($ex.Count -lt 15) { $ex.Add(('different time: {0} ({1:u} now, {2:u} before)' -f $rel, $fi.LastWriteTimeUtc, $mt)) }; continue
+            }
+            if ($fi.CreationTime -gt $cut) { $sum.today++; if ($ex.Count -lt 15) { $ex.Add(('same, but created {0:yyyy-MM-dd HH:mm} (a copy): {1}' -f $fi.CreationTime, $rel)) } }
+            $sum.ok++; $per[$top].ok++
+        } catch { $sum.err++; if ($ex.Count -lt 15) { $ex.Add(('could not check: {0} ({1})' -f $rel, (Get-HcShortError $_))) } }
+    }
+    $line = ('Check of {0} against the sync index made before the move: {1} files listed, {2} identical (same size and time), {3} missing, {4} different size, {5} different time, {6} could not be checked; {7} of the identical ones were created this evening (copies)' -f
+        $fp, $sum.exp, $sum.ok, $sum.missing, $sum.size, $sum.time, $sum.err, $sum.today)
+    $parts = @(); foreach ($k in ($per.Keys | Sort-Object)) { $parts += ('{0} {1}/{2}' -f $k, $per[$k].ok, $per[$k].exp) }
+    $line2 = 'Identical per entry: ' + ($parts -join '; ')
+    Write-HcLog $line 'WARN'
+    Write-HcLog $line2 'WARN'
+    foreach ($e in $ex) { Write-HcLog ('  ' + $e) 'WARN' }
+    # the Desktop's folders with the name of a files folder entry (made by hand this evening)
+    $desk = Get-HcDesktopDir
+    $extra = New-Object System.Collections.Generic.List[string]
+    foreach ($k in @($per.Keys)) {
+        $dd = Join-Path $desk $k
+        if (-not [System.IO.Directory]::Exists($dd)) { continue }
+        foreach ($f in @([System.IO.Directory]::GetFiles($dd, '*', [System.IO.SearchOption]::AllDirectories) | Select-Object -First 40)) {
+            $rel = $f.Substring($desk.TrimEnd('\').Length + 1)
+            $fi = New-Object System.IO.FileInfo($f)
+            $cf = New-Object System.IO.FileInfo((Join-Path $fp $rel))
+            $same = 'not in the Cloud folder'
+            if ($cf.Exists) { $same = $(if ($cf.Length -eq $fi.Length) { 'same size as the Cloud copy' } else { 'differs from the Cloud copy' }) }
+            $extra.Add(('Desktop {0}: {1} bytes, created {2:yyyy-MM-dd HH:mm} - {3}' -f $rel, $fi.Length, $fi.CreationTime, $same))
+        }
+    }
+    foreach ($e in $extra) { Write-HcLog $e 'WARN' }
+    $cl['verify_summary'] = (@($line, $line2) + @($ex) + @($extra)) -join "`n"
+    try { [System.IO.File]::WriteAllText($marker, [string]$cl['verify_summary'], (New-Object System.Text.UTF8Encoding($false))) } catch { }
+    $cl['verify_done'] = $true
+}
+
 function Add-HcCloudShortcutOnce {
     <#
         2.0.5 (2026-12-11, the owner looked for the Cloud folder on the Desktop): one Desktop shortcut named like the
@@ -3662,6 +3764,7 @@ function Invoke-HcKeepPass {
     if ($script:Hc.v1_layout) { return }      # an older agent without keep lists is about to take over
     [void](Invoke-HcSafely 'put back' { Invoke-HcPutBackOnce -Cfg $Cfg })
     [void](Invoke-HcSafely 'cloud shortcut' { Add-HcCloudShortcutOnce -Cfg $Cfg })
+    [void](Invoke-HcSafely 'index check' { Test-HcFilesAgainstIndexOnce -Cfg $Cfg })
     $cl = $script:Hc.cloud
     foreach ($f in (Get-HcKeepFolderList $Cfg)) {
         $lay = Invoke-HcSafely ('keep layout ' + $f.kind) { Update-HcFolderLayout -Cfg $Cfg -Folder $f -NoHub:$NoHub }
