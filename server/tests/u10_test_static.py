@@ -52,7 +52,7 @@ class TestStatic(unittest.TestCase):
         self.assertTrue(data.endswith(b"\r\n"))
         text = data.decode("ascii")
         m = re.findall(r"(?m)^\$script:AgentVersion\s*=\s*'([0-9.]+)'", text)
-        self.assertEqual(m, ["2.0.1"])   # v2 (U13): the cloud-drive agent
+        self.assertEqual(m, ["2.0.4"])   # v2 (U13): the cloud-drive agent
 
     def test_agent_ps1_has_no_dangerous_constructs(self):
         text = c.rb(c.AGENT_PS1).decode("ascii")

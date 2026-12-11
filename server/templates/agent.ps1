@@ -73,7 +73,7 @@ param(
 )
 
 # The hub (hub.py init) reads the version from this exact line.
-$script:AgentVersion = '2.0.1'
+$script:AgentVersion = '2.0.4'
 
 # ------------------------------------------------------------------------------------------------ constants
 $script:HcSecretPattern = '(?i)apikey|api-key|password|token|secret'
@@ -2381,6 +2381,9 @@ function Get-HcDiagText {
     $df = Get-HcDiskFree $Cfg
     foreach ($k in @($df.Keys)) { $diag.Add(('{0} {1}' -f $k, [string]::Format($inv, '{0:0.0}', $df[$k]))) }
 
+    $diag.Add('== Files folder entries (where they are now) ==')
+    try { foreach ($ln in (Get-HcCloudFindLines $Cfg)) { $diag.Add($ln) } } catch { $diag.Add('could not look: ' + (Get-HcShortError $_)) }
+
     $diag.Add('== Time ==')
     $tz = [System.TimeZoneInfo]::Local
     $diag.Add(('local {0}  zone {1} ({2})  utc {3}' -f [DateTimeOffset]::Now.ToString('yyyy-MM-dd HH:mm:ss zzz', $inv), $tz.Id,
@@ -2396,6 +2399,107 @@ function Get-HcDiagText {
 
     $safe = Select-HcSafeLines -Lines $diag.ToArray()
     return (Limit-HcUtf8Text -Text ($safe -join "`n") -MaxBytes $script:HcMaxOutputBytes)
+}
+
+function Get-HcCloudFindLines {
+    <#
+        2.0.3 (2026-12-11, home-pc's Cloud folder went missing): where the files folder's entries are now - the files
+        folder itself, the Desktop, the user folder, this user's Recycle Bin and every other drive (a USB copy).
+        Read-only: nothing is moved or changed.
+    #>
+    param($Cfg)
+    $out = New-Object System.Collections.Generic.List[string]
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $fp = [string]$Cfg.folder_paths['files']
+    $desk = Get-HcDesktopDir
+    $prof = [string]$env:USERPROFILE
+    $names = @{}
+    foreach ($n in @('Cloud', 'Obsidian', 'Trading', 'Server + Cloud Shit', 'home-cloud-main.zip', 'Obsidian.zip')) { $names[$n] = $true }
+    if ($fp -and [System.IO.Directory]::Exists($fp)) { foreach ($n in (Read-HcKeepFile $fp).names) { $names[$n] = $true } }
+    $sizeOf = {
+        param([string]$P)
+        $s = Get-HcEntrySize -Path $P -LockCheckMax 0
+        return ('files={0} GB={1}' -f $s.files, [string]::Format($inv, '{0:0.00}', $s.bytes / 1GB))
+    }
+    $fmtEntry = {
+        param($E, [bool]$Big)
+        $l = '  {0}{1}  modified {2}  created {3}' -f $E.Name, $(if ($E.PSIsContainer) { '\' } else { '' }),
+            $E.LastWriteTime.ToString('yyyy-MM-dd HH:mm', $inv), $E.CreationTime.ToString('yyyy-MM-dd HH:mm', $inv)
+        if ($Big) { $l += '  ' + (& $sizeOf $E.FullName) }
+        return $l
+    }
+    $out.Add(('files folder {0}: exists={1}  names looked for: {2}' -f $fp, [bool]($fp -and [System.IO.Directory]::Exists($fp)), (@($names.Keys) -join ', ')))
+    foreach ($root in @($fp, $desk)) {
+        if (-not $root -or -not [System.IO.Directory]::Exists($root)) { continue }
+        $out.Add(('-- {0}' -f $root))
+        foreach ($e in @(Get-ChildItem -LiteralPath $root -Force -ErrorAction SilentlyContinue)) {
+            $out.Add((& $fmtEntry $e (($root -eq $fp) -or $names.ContainsKey($e.Name))))
+        }
+    }
+    if ($prof -and [System.IO.Directory]::Exists($prof)) {
+        $out.Add(('-- {0} (entries named like the files folder or its entries, two levels)' -f $prof))
+        foreach ($e in @(Get-ChildItem -LiteralPath $prof -Force -Directory -ErrorAction SilentlyContinue)) {
+            if ($e.Name -eq 'AppData') { continue }
+            if ($names.ContainsKey($e.Name) -or $e.Name -like 'Cloud*') { $out.Add((& $fmtEntry $e $true)) }
+            if ($e.FullName -eq $fp -or $e.FullName -eq $desk) { continue }
+            foreach ($e2 in @(Get-ChildItem -LiteralPath $e.FullName -Force -ErrorAction SilentlyContinue)) {
+                if ($e2.FullName -eq $desk -or $e2.FullName -eq $fp) { continue }
+                if ($names.ContainsKey($e2.Name) -or $e2.Name -like 'Cloud*') { $out.Add(('  ' + $e.Name + '\' + ((& $fmtEntry $e2 $true).TrimStart()))) }
+            }
+        }
+    }
+    $out.Add('-- Recycle Bin (this user; entries deleted from ' + $prof + ', newest first)')
+    $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $rows = New-Object System.Collections.Generic.List[object]
+    foreach ($dr in [System.IO.DriveInfo]::GetDrives()) {
+        if (-not $dr.IsReady -or $dr.DriveType -eq [System.IO.DriveType]::Network -or $dr.DriveType -eq [System.IO.DriveType]::CDRom) { continue }
+        $bin = Join-Path $dr.RootDirectory.FullName ('$Recycle.Bin\' + $sid)
+        if (-not [System.IO.Directory]::Exists($bin)) { continue }
+        foreach ($i in @([System.IO.Directory]::GetFiles($bin, '$I*'))) {
+            try {
+                $b = [System.IO.File]::ReadAllBytes($i)
+                if ($b.Length -lt 28) { continue }
+                $ver = [BitConverter]::ToInt64($b, 0)
+                $size = [BitConverter]::ToInt64($b, 8)
+                $when = [DateTime]::FromFileTime([BitConverter]::ToInt64($b, 16))
+                if ($ver -ge 2) {
+                    $len = [BitConverter]::ToInt32($b, 24)
+                    $orig = [System.Text.Encoding]::Unicode.GetString($b, 28, [Math]::Max(0, [Math]::Min(($len - 1) * 2, $b.Length - 28)))
+                } else {
+                    $orig = [System.Text.Encoding]::Unicode.GetString($b, 24, [Math]::Min(520, $b.Length - 24)).TrimEnd([char]0)
+                }
+                $orig = $orig.TrimEnd([char]0)
+                if (-not $orig.StartsWith($prof, [StringComparison]::OrdinalIgnoreCase)) { continue }
+                $rn = '$R' + [System.IO.Path]::GetFileName($i).Substring(2)
+                $rp = Join-Path $bin $rn
+                $rows.Add([pscustomobject]@{ when = $when; orig = $orig; size = $size; r = $rp
+                        has = ([System.IO.Directory]::Exists($rp) -or [System.IO.File]::Exists($rp)) })
+            } catch { }
+        }
+    }
+    $sorted = @($rows | Sort-Object -Property when -Descending)
+    $out.Add(('  {0} entries' -f $sorted.Count))
+    foreach ($r in ($sorted | Select-Object -First 60)) {
+        $out.Add(('  {0}  GB={1}  {2}  -> {3} (there: {4})' -f $r.when.ToString('yyyy-MM-dd HH:mm', $inv),
+                [string]::Format($inv, '{0:0.00}', $r.size / 1GB), $r.orig, $r.r, $r.has))
+    }
+    $out.Add('-- Drives (entries named like the files folder or its entries, two levels; C: is above)')
+    foreach ($dr in [System.IO.DriveInfo]::GetDrives()) {
+        if (-not $dr.IsReady) { $out.Add(('  {0} {1} not ready' -f $dr.Name, $dr.DriveType)); continue }
+        $out.Add(('  {0} {1} {2} label="{3}" free GB={4} of {5}' -f $dr.Name, $dr.DriveType, $dr.DriveFormat, $dr.VolumeLabel,
+                [string]::Format($inv, '{0:0.0}', $dr.AvailableFreeSpace / 1GB), [string]::Format($inv, '{0:0.0}', $dr.TotalSize / 1GB)))
+        if ($dr.RootDirectory.FullName -like 'C:*' -or $dr.DriveType -eq [System.IO.DriveType]::Network -or $dr.DriveType -eq [System.IO.DriveType]::CDRom) { continue }
+        foreach ($t in @(Get-ChildItem -LiteralPath $dr.RootDirectory.FullName -Force -ErrorAction SilentlyContinue)) {
+            if ($t.Name -like '$*' -or $t.Name -eq 'System Volume Information') { continue }
+            if ($names.ContainsKey($t.Name) -or $t.Name -like 'Cloud*') { $out.Add(('  ' + $t.FullName + '  ' + (& $sizeOf $t.FullName))) }
+            elseif ($t.PSIsContainer) {
+                foreach ($t2 in @(Get-ChildItem -LiteralPath $t.FullName -Force -ErrorAction SilentlyContinue)) {
+                    if ($names.ContainsKey($t2.Name) -or $t2.Name -like 'Cloud*') { $out.Add(('  ' + $t2.FullName + '  ' + (& $sizeOf $t2.FullName))) }
+                }
+            }
+        }
+    }
+    return $out.ToArray()
 }
 
 function Invoke-HcAction {
@@ -3205,7 +3309,7 @@ function Get-HcFolderMatcherLines {
 function Set-HcControlFilesHidden {
     <# marks Syncthing's control files in a linked folder hidden (the apps folder can be the Desktop) #>
     param([string]$Folder)
-    foreach ($n in @('.stignore', '.stglobalignore', '.stkeep')) {
+    foreach ($n in @('.stignore', '.stglobalignore', '.stkeep', 'SERVER-APPS.md')) {    # 2.0.2: SERVER-APPS.md too (Claude still reads it)
         $p = Join-Path $Folder $n
         try {
             if ([System.IO.File]::Exists($p)) {
@@ -3465,10 +3569,73 @@ function Restore-HcV1Layout {
     return $res
 }
 
+function Invoke-HcPutBackOnce {
+    <#
+        2.0.4 (2026-12-11, one time): home-pc's files folder entries were moved to the Desktop by accident (at 01:37 the
+        Desktop got Obsidian, Trading and Server + Cloud Shit; the files folder kept only its zip files). Every entry on
+        the files folder's keep list that is missing there but sits on the Desktop as a folder is moved back (same disk:
+        a rename - nothing is copied or deleted), then its line leaves the Desktop's keep list. An entry whose zip is
+        still being written (<name>.zip open on the Desktop or in the files folder) waits for it. Runs every 30 s until
+        nothing is left to move (at most 24 h), then never again (marker file in the agent folder).
+    #>
+    param($Cfg)
+    if ($env:HUB_STAGING -eq '1' -and -not $env:HOMECLOUD_TEST_PUTBACK) { return }
+    $cl = $script:Hc.cloud
+    if ($cl['putback_done']) { return }
+    $marker = Join-Path $script:HcPaths.Home 'putback-20261211.done'
+    if ([System.IO.File]::Exists($marker)) { $cl['putback_done'] = $true; return }
+    $now = Get-HcMonoSeconds
+    if ($null -ne $cl['putback_next'] -and $now -lt [double]$cl['putback_next']) { return }
+    $cl['putback_next'] = $now + 30
+    if ($null -eq $cl['putback_until']) { $cl['putback_until'] = $now + 86400 }
+    $fp = [string]$Cfg.folder_paths['files']
+    $ap = [string]$Cfg.folder_paths['apps']
+    $desk = Get-HcDesktopDir
+    if (-not $fp -or -not [System.IO.Directory]::Exists((Join-Path $fp '.stfolder'))) { return }
+    if (-not $desk -or -not [System.IO.Directory]::Exists($desk)) { return }
+    $left = 0
+    foreach ($n in @((Read-HcKeepFile $fp).names)) {
+        $dst = Join-Path $fp $n
+        $src = Join-Path $desk $n
+        if ((Test-HcPathExists $dst) -or -not [System.IO.Directory]::Exists($src)) { continue }
+        $busy = ''
+        foreach ($z in @((Join-Path $desk ($n + '.zip')), (Join-Path $fp ($n + '.zip')))) {
+            if (-not [System.IO.File]::Exists($z)) { continue }
+            try { $fs = [System.IO.File]::Open($z, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read); $fs.Dispose() }
+            catch { $busy = $z }
+        }
+        if ($busy) {
+            $left++
+            Write-HcLogLimited ('putback-zip:' + $n) ('{0} goes back to {1} once {2} is finished' -f $src, $fp, $busy) 'INFO'
+            continue
+        }
+        try {
+            [System.IO.Directory]::Move($src, $dst)
+        } catch {
+            $left++
+            Write-HcLogLimited ('putback:' + $n) ('{0} could not go back to {1} yet: {2}' -f $src, $fp, (Get-HcShortError $_))
+            continue
+        }
+        Write-HcLog ('Put back into the files folder (it had been moved to the Desktop): {0} -> {1}' -f $src, $dst) 'WARN'
+        if ($ap -and (Test-HcSamePath $ap $desk)) {
+            try {
+                $r = Set-HcKeep -Cfg $Cfg -Kind 'apps' -Name $n -Remove
+                if ($r.changed) { Write-HcLog ('apps: {0} left the Desktop keep list (it is back in the files folder)' -f $n) }
+            } catch { Write-HcLog ('apps: {0} could not leave the Desktop keep list: {1}' -f $n, (Get-HcShortError $_)) 'WARN' }
+        }
+    }
+    if ($left -eq 0 -or $now -ge [double]$cl['putback_until']) {
+        try { [System.IO.File]::WriteAllText($marker, [string](Get-HcNow)) } catch { }
+        $cl['putback_done'] = $true
+        Write-HcLog ('Put-back check finished ({0} entries still waiting)' -f $left)
+    }
+}
+
 function Invoke-HcKeepPass {
     <# every 5 s: layout / migration of each linked folder, then auto-keep and the watch on cached files #>
     param($Cfg, [switch]$NoHub)
     if ($script:Hc.v1_layout) { return }      # an older agent without keep lists is about to take over
+    [void](Invoke-HcSafely 'put back' { Invoke-HcPutBackOnce -Cfg $Cfg })
     $cl = $script:Hc.cloud
     foreach ($f in (Get-HcKeepFolderList $Cfg)) {
         $lay = Invoke-HcSafely ('keep layout ' + $f.kind) { Update-HcFolderLayout -Cfg $Cfg -Folder $f -NoHub:$NoHub }
@@ -4029,11 +4196,23 @@ function Move-HcFilesFolder {
 }
 
 function Update-HcHomeShortcut {
-    <# "Home Cloud Files" on the Desktop -> the files folder; Explorer's Quick access once (best effort, not in tests) #>
+    <#
+        2.0.2: the files folder is pinned to Explorer's Quick access once (best effort, not in tests). No Desktop
+        shortcut any more (the owner: everything of the server lives in the files folder, not on the Desktop); the
+        "Home Cloud Files" shortcut that 2.0.0/2.0.1 made is removed when it points at the files folder.
+    #>
     param([string]$Path)
-    if (-not $Path -or -not [System.IO.Directory]::Exists($Path) -or -not (Test-HcShortcutsAllowed)) { return }
+    if (-not $Path -or -not [System.IO.Directory]::Exists($Path)) { return }
     $lnk = Join-Path (Get-HcDesktopDir) 'Home Cloud Files.lnk'
-    if (Set-HcShortcut -Path $lnk -Target $Path -Description 'Home Cloud - the files of your cloud on this PC') { Write-HcLog ('Desktop shortcut "Home Cloud Files" -> ' + $Path) }
+    if ([System.IO.File]::Exists($lnk)) {
+        $sh = $null
+        try {
+            $sh = New-Object -ComObject WScript.Shell
+            $t = [string]$sh.CreateShortcut($lnk).TargetPath
+            if (Test-HcSamePath $t $Path) { [System.IO.File]::Delete($lnk); Write-HcLog 'Desktop shortcut "Home Cloud Files" removed (the files folder is in Quick access)' }
+        } catch { } finally { if ($sh) { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($sh) } }
+    }
+    if (-not (Test-HcShortcutsAllowed)) { return }
     $store = Get-HcCloudStore
     if ($env:HUB_STAGING -ne '1' -and -not (Test-HcSamePath $store.pinned_home $Path)) {
         try {

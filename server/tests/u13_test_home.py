@@ -89,8 +89,7 @@ class TestRepoint(HomeBase):
         self.assertEqual(cj["server_device_id"], c.SERVER_ID)          # every other key stays
         self.assertEqual(HUB.reports[-1]["cloud"]["home"]["state"], "repointed")
         lnk = os.path.join(s.env_for(base)["HOMECLOUD_TEST_DESKTOP"], "Home Cloud Files.lnk")
-        self.assertTrue(os.path.exists(lnk))
-        self.assertEqual(lnk_target(base, lnk).lower(), target.lower())
+        self.assertFalse(os.path.exists(lnk))                       # 2.0.2: no Desktop shortcut
         # the next run works in the new place (no second move)
         ST.reset(); ST.add_folder("files", target)
         self.once(base, home)
@@ -103,6 +102,9 @@ class TestRepoint(HomeBase):
         with open(os.path.join(old, "letter.docx"), "wb") as fh:
             fh.write(b"mine")
         ST.add_folder("files", old)
+        desk = s.env_for(base)["HOMECLOUD_TEST_DESKTOP"]
+        make_lnk(base, os.path.join(desk, "Home Cloud Files.lnk"), old)           # made by 2.0.0/2.0.1
+        make_lnk(base, os.path.join(desk, "Other.lnk"), old)                      # not ours by name: stays
         self.once(base, home)
         self.assertEqual(c.rb(os.path.join(old, "letter.docx")), b"mine")
         self.assertTrue(os.path.exists(os.path.join(old, ".stfolder")))
@@ -112,8 +114,9 @@ class TestRepoint(HomeBase):
         self.assertEqual(home_rep["state"], "kept-old")
         self.assertIn("never your files", home_rep["note"])
         self.assertEqual(c.read_json(os.path.join(home, "client.json"))["folders"]["files"], old)
-        lnk = os.path.join(s.env_for(base)["HOMECLOUD_TEST_DESKTOP"], "Home Cloud Files.lnk")
-        self.assertEqual(lnk_target(base, lnk).lower(), old.lower())
+        self.assertFalse(os.path.exists(os.path.join(desk, "Home Cloud Files.lnk")))   # 2.0.2 removes it
+        self.assertTrue(os.path.exists(os.path.join(desk, "Other.lnk")))
+        self.assertIn('Desktop shortcut "Home Cloud Files" removed', s.agent_log(home))
 
     def test_target_with_something_in_it_is_not_used(self):
         base, home, cfg, old, target = self.old_home("busytarget")
