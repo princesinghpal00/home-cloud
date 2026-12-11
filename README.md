@@ -48,15 +48,37 @@ itself. Other people's projects are only proposed ("Do it" / "No"). The trading 
 checks and Claude's own limits are never changed automatically. A good update is saved to this repository; if the
 upload to GitHub fails, it is only noted.
 
+## Set up a new PC
+
+Open a normal PowerShell window (not as administrator) and run:
+
+```powershell
+irm https://raw.githubusercontent.com/princesinghpal00/home-cloud/main/install/setup.ps1 | iex
+```
+
+It shows a checklist and asks before it installs anything. Run it again at any time; finished steps are skipped.
+
+1. **winget**, the Windows package installer (opens the Microsoft Store on "App Installer" when it is missing)
+2. **Tailscale**, the private network to the server; you sign in with the same account the server uses
+3. **The server**: checks that this PC reaches Home Cloud over Tailscale
+4. **GitHub Desktop and Git**
+5. **Microsoft Edge WebView2 runtime**, which the app draws its window with
+6. **Join**: pairs the PC with the server, installs **Syncthing** (the file sync) and the Home Cloud helper; the
+   helper installs the app and the Desktop folder **HOME CLOUD DESKTOP** (the app and the Cloud folder)
+7. **Open the app**: only when every step above is done
+
+`HOMECLOUD_CHECK=1` only shows the checklist; `HOMECLOUD_SERVER` / `HOMECLOUD_PORT` change the server's
+Tailscale name (default `asus`) and port (default 8790); `HOMECLOUD_YES=1` answers yes to every question.
+
 ## Install on a PC
 
 **Nothing to do on a PC that is joined to Home Cloud.** Its Home Cloud helper (the agent, now 2.0.0) installs
 the app by itself from the server - not from GitHub - checks the download's SHA-256, puts it in
-`%LOCALAPPDATA%\Programs\Home Cloud`, adds **Home Cloud** to the Desktop and the Start menu and opens it once. When
+`%LOCALAPPDATA%\Programs\Home Cloud`, adds **Home Cloud** to the Desktop folder **HOME CLOUD DESKTOP** (with a shortcut to the Cloud folder) and the Start menu and opens it once. When
 the server has a newer app, the helper updates it the next time the app is closed. The helper updates itself the
 same way.
 
-A PC on your Tailscale network that is not joined can install the app with one line in PowerShell:
+On a joined PC the app can also be installed again with one line in PowerShell (a PC that has not finished setup is sent to the setup above):
 
 ```powershell
 irm http://asus.taila43958.ts.net:8790/web/dl/install.ps1 | iex

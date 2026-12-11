@@ -10,6 +10,14 @@
     $dest = Join-Path $env:LOCALAPPDATA 'Programs\Home Cloud'
     $app = Join-Path $dest 'app'
     $exe = Join-Path $app 'Home Cloud.exe'
+    # the app opens only on a PC that finished Home Cloud setup (Tailscale, GitHub, WebView2, joined with Syncthing)
+    if (-not (Test-Path -LiteralPath (Join-Path $env:USERPROFILE 'HomeCloudAgent\client.json'))) {
+        Write-Host ''
+        Write-Host 'This PC has not finished Home Cloud setup yet. Run the setup first; it installs everything the app' -ForegroundColor Yellow
+        Write-Host 'needs, joins this PC and then opens the app:' -ForegroundColor Yellow
+        Write-Host '  irm https://raw.githubusercontent.com/princesinghpal00/home-cloud/main/install/setup.ps1 | iex' -ForegroundColor Cyan
+        return
+    }
     Write-Host ''
     Write-Host ('Installing Home Cloud ' + $ver + ' ...') -ForegroundColor Cyan
     $tmp = Join-Path $env:TEMP ('HomeCloud-' + [guid]::NewGuid().ToString('N') + '.zip')
