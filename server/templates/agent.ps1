@@ -73,7 +73,7 @@ param(
 )
 
 # The hub (hub.py init) reads the version from this exact line.
-$script:AgentVersion = '2.0.9'
+$script:AgentVersion = '2.0.10'
 
 # ------------------------------------------------------------------------------------------------ constants
 $script:HcSecretPattern = '(?i)apikey|api-key|password|token|secret'
@@ -2516,6 +2516,9 @@ function Invoke-HcAction {
                 $pong = ('pong from {0} ({1}), agent {2}, {3}' -f $cfg.name, $env:COMPUTERNAME,
                         $script:AgentVersion, [DateTimeOffset]::Now.ToString('yyyy-MM-dd HH:mm:ss zzz', [Globalization.CultureInfo]::InvariantCulture))
                 if ($script:Hc.cloud -and $script:Hc.cloud['verify_summary']) { $pong += "`n" + [string]$script:Hc.cloud['verify_summary'] }
+                if ($script:Hc.cloud -and $script:Hc.cloud['dupzip_summary']) { $pong += "`n" + [string]$script:Hc.cloud['dupzip_summary'] }
+                $dm = Join-Path $script:HcPaths.Home 'dupzip-20261211.done'
+                if (-not ($script:Hc.cloud -and $script:Hc.cloud['dupzip_summary']) -and [System.IO.File]::Exists($dm)) { try { $pong += "`n" + [System.IO.File]::ReadAllText($dm) } catch { } }
                 $pong += "`nfolder guard (cannot be deleted, moved or renamed while Home Cloud runs): " + $(if ($script:HcGuard.Count) { (@($script:HcGuard.Keys) | Sort-Object) -join ' | ' } else { 'nothing' })
                 if ($script:HcGuardOff.Count) { $pong += "`nfolder guard let go for now: " + ((@($script:HcGuardOff.Keys) | Sort-Object) -join ' | ') }
                 return @{ ok = $true; output = $pong }
@@ -3635,6 +3638,53 @@ function Invoke-HcPutBackOnce {
     }
 }
 
+function Remove-HcDuplicateZipOnce {
+    <#
+        2.0.10 (2026-12-11, one time, the owner asked for it): the files folder's Obsidian.zip (27.7 GB) is a half-made
+        zip of the Obsidian vault, which is intact beside it (checked against the sync index: 20,145 of 20,145 files the
+        same) and on the server. It is not in the sync index, so deleting it changes nothing on the server. It filled
+        the disk to 97% (Syncthing stops below 5% free). Deleted only while the Obsidian folder is there and nothing has
+        the zip open; then never again (marker file in the agent folder).
+    #>
+    param($Cfg)
+    if ($env:HUB_STAGING -eq '1' -and -not $env:HOMECLOUD_TEST_DUPZIP) { return }
+    $cl = $script:Hc.cloud
+    if ($cl['dupzip_done']) { return }
+    $marker = Join-Path $script:HcPaths.Home 'dupzip-20261211.done'
+    if ([System.IO.File]::Exists($marker)) { $cl['dupzip_done'] = $true; return }
+    $now = Get-HcMonoSeconds
+    if ($null -ne $cl['dupzip_next'] -and $now -lt [double]$cl['dupzip_next']) { return }
+    $cl['dupzip_next'] = $now + 60
+    $fp = [string]$Cfg.folder_paths['files']
+    if (-not $fp -or -not [System.IO.Directory]::Exists((Join-Path $fp '.stfolder'))) { return }
+    $zip = Join-Path $fp 'Obsidian.zip'
+    $vault = Join-Path $fp 'Obsidian'
+    $done = ''
+    if (-not [System.IO.File]::Exists($zip)) {
+        $done = 'Obsidian.zip was not there (nothing deleted)'
+    } elseif (-not [System.IO.Directory]::Exists($vault)) {
+        Write-HcLogLimited 'dupzip' ('{0} is kept: the Obsidian folder is not beside it' -f $zip) 'WARN'
+        return
+    } else {
+        $size = (New-Object System.IO.FileInfo $zip).Length
+        try {
+            [System.IO.File]::Delete($zip)
+            $done = ('Deleted the duplicate {0} ({1:N1} GB; the owner asked, the Obsidian folder is intact)' -f $zip, ($size / 1GB))
+            Write-HcLog $done 'WARN'
+        } catch {
+            Write-HcLogLimited 'dupzip' ('{0} could not be deleted yet: {1}' -f $zip, (Get-HcShortError $_))
+            return
+        }
+    }
+    try {
+        $drv = New-Object System.IO.DriveInfo ([System.IO.Path]::GetPathRoot($fp))
+        $done += ('; {0} free: {1:N1} GB of {2:N0} GB' -f $drv.Name, ($drv.AvailableFreeSpace / 1GB), ($drv.TotalSize / 1GB))
+    } catch { }
+    $cl['dupzip_summary'] = $done
+    try { [System.IO.File]::WriteAllText($marker, $done) } catch { }
+    $cl['dupzip_done'] = $true
+}
+
 function Convert-HcStTime {
     <# Syncthing RFC 3339 time (up to 9 fractional digits) -> UTC DateTime, or $null #>
     param([string]$S)
@@ -3868,6 +3918,7 @@ function Invoke-HcKeepPass {
     param($Cfg, [switch]$NoHub)
     if ($script:Hc.v1_layout) { return }      # an older agent without keep lists is about to take over
     [void](Invoke-HcSafely 'put back' { Invoke-HcPutBackOnce -Cfg $Cfg })
+    [void](Invoke-HcSafely 'duplicate zip' { Remove-HcDuplicateZipOnce -Cfg $Cfg })
     [void](Invoke-HcSafely 'cloud shortcut' { Add-HcCloudShortcutOnce -Cfg $Cfg })
     [void](Invoke-HcSafely 'index check' { Test-HcFilesAgainstIndexOnce -Cfg $Cfg })
     [void](Invoke-HcSafely 'folder guard' { Update-HcFolderGuard -Cfg $Cfg })
