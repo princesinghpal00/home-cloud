@@ -112,7 +112,7 @@ class TestSmoke(unittest.TestCase):
             self.assertEqual(rep["folders"][0]["upload"], {"need_items": 1, "need_bytes": hello_size,
                                                            "need_deletes": 0, "pct": 0.0})
             self.assertEqual(rep["folders"][0]["download"], {"need_items": 0, "need_bytes": 0, "pct": 100})
-            self.assertEqual(list(rep.keys())[-4:], ["progress", "keep", "queue", "cloud"])   # v2 (U13) blocks at the end
+            self.assertEqual(list(rep.keys())[-5:], ["progress", "keep", "queue", "cloud", "review"])   # v2 (U13) blocks at the end
 
             # 2c. the sync progress window (staging hook = left-click path) was on screen for about 3 s
             log_path = os.path.join(home, "agent.log")

@@ -1140,6 +1140,11 @@ class Assistant:
         out.sort(key=lambda x: float(x.get("at") or 0), reverse=True)
         return out
 
+    def is_running(self, session: str) -> bool:
+        """True while a turn of this conversation runs (hubtool's remote-access commands are accepted only then)."""
+        s = str(session or "")
+        return bool(s) and s in self._running
+
     def status(self) -> dict:
         return {"ok": True, "enabled": bool(self.cfg("enabled")), "claude": bool(self.claude_program()),
                 "model": self.model(), "effort": self.effort(), "permission_mode": self.permission_mode(),

@@ -1,7 +1,7 @@
 """hubtool.py - the Home Cloud tool used by the doctor Claude and by the remote Claude (addendum H5).
 
 It only talks HTTP to the hub on 127.0.0.1 (port 8790; a test hub sets HOMECLOUD_HUB_PORT to one of its test ports)
-and has no command that writes files, runs programs, touches tailscale, the gateway, scheduled tasks or the trading
+and has no command that writes files on asus, runs programs on asus, touches tailscale, the gateway, scheduled tasks or the trading
 apps. Output is plain text. Exit code 0 = done, 1 = failed / not allowed.
 
   python hubtool.py ping
@@ -25,6 +25,13 @@ apps. Output is plain text. Exit code 0 = done, 1 = failed / not allowed.
   python hubtool.py cloud free <computer> files|apps "<top-level name>"
   python hubtool.py cloud restore files|apps <id> [<id> ...]
   python hubtool.py pc <computer> pause|resume
+  python hubtool.py pc <computer> review files|apps server-wins|keep-mine
+  python hubtool.py pc <computer> ls "C:\\path"
+  python hubtool.py pc <computer> read "C:\\path\\file" [--bytes N]
+  python hubtool.py pc <computer> write "C:\\path\\file" --from <file on asus>
+  python hubtool.py pc <computer> rm "C:\\path"
+  python hubtool.py pc <computer> run "<PowerShell command>" [--timeout S]
+  python hubtool.py pc <computer> result <action id>
   python hubtool.py upgrades
   python hubtool.py upgrades report [YYYY-MM-DD]
   python hubtool.py upgrades do|no ready|<idea id>
@@ -40,6 +47,7 @@ app only) answers them through /api/upgrades/answer.
 """
 from __future__ import annotations
 
+import base64
 import http.client
 import json
 import os
@@ -48,6 +56,7 @@ import socket
 import sys
 import time
 import urllib.parse
+from pathlib import Path
 
 DEFAULT_PORT = 8790
 # the live hub, or a hub test instance (spec 2.2 test ranges, v2 H20 test ranges 19300-19499); never a trading app or
@@ -95,6 +104,9 @@ def call(method: str, path: str, body=None, timeout: float = 30.0):
     run_id = os.environ.get("HOMECLOUD_RUN_ID", "")
     if RUN_ID_RE.match(run_id):
         headers["X-HomeCloud-Run"] = run_id
+    sid = os.environ.get("HOMECLOUD_ASSISTANT_SESSION", "").strip()
+    if re.match(r"^[A-Za-z0-9-]{8,80}$", sid):
+        headers["X-HomeCloud-Assistant"] = sid      # the hub checks that this conversation's turn is running
     data = None
     if method == "POST":
         data = json.dumps(body if body is not None else {}, ensure_ascii=False).encode("utf-8")
@@ -832,11 +844,106 @@ def _device_id_of(name: str) -> tuple:
     raise ToolError(f"no joined computer called {name} (see: python hubtool.py devices)")
 
 
+PC_REMOTE = ("review", "ls", "read", "write", "rm", "run", "result")
+PC_USAGE = ("usage: pc <computer> pause|resume\n"
+            "       pc <computer> review files|apps server-wins|keep-mine\n"
+            "       pc <computer> ls \"C:\\path\"\n"
+            "       pc <computer> read \"C:\\path\\file\" [--bytes N]   (a binary file comes back as base64)\n"
+            "       pc <computer> write \"C:\\path\\file\" --from <file on asus>   (the old file goes to the Recycle Bin)\n"
+            "       pc <computer> rm \"C:\\path\"   (to the Recycle Bin, never a permanent delete)\n"
+            "       pc <computer> run \"<PowerShell command>\" [--timeout S]   (S 1-600, default 60)\n"
+            "       pc <computer> result <action id>   (the answer of a run that took longer than 60 s)")
+
+
+def _remote_call(dev: str, shown: str, action: str, args: dict, wait_s: float = 60) -> dict:
+    st, res = call("POST", "/api/tool/agent", {"device": dev, "action": action, "args": args, "wait_s": wait_s},
+                   timeout=wait_s + 30)
+    if st != 200:
+        need_ok(st, res, f"pc {shown} {action}")
+    if not isinstance(res, dict):
+        raise ToolError(f"pc {action}: unexpected answer from the hub")
+    if res.get("pending"):
+        raise ToolError(f"{shown} has not answered yet (action {res.get('id')}). It may be off, asleep or still "
+                        f"working; ask again with: python hubtool.py pc {shown} result {res.get('id')}")
+    if not res.get("ok"):
+        raise ToolError(f"{action} on {shown} refused or failed: {str(res.get('output') or 'no details').rstrip()}")
+    return res
+
+
+def cmd_pc_remote(args) -> str:
+    """2026-12-14: remote access to a PC (only Claude in the app, during the owner's conversation; the hub checks)."""
+    sub = args[1]
+    owner_assistant_only(f"pc {sub}")
+    pos, o = split_opts(args[2:], {"bytes": False, "from": False, "timeout": False})
+    dev, shown = _device_id_of(_computer(args[0]))
+    if sub == "review":
+        if len(pos) != 2 or pos[0] not in CLOUD_FOLDERS or pos[1] not in ("server-wins", "keep-mine"):
+            raise ToolError(PC_USAGE)
+        res = _remote_call(dev, shown, "review", {"folder": pos[0], "choice": pos[1]})
+        return f"{shown}: {str(res.get('output') or 'done').strip()}"
+    if sub == "result":
+        if len(pos) != 1 or not re.match(r"^a-[0-9a-f]{12}$", pos[0]):
+            raise ToolError(PC_USAGE)
+        st, res = call("GET", "/api/tool/agent/result?" + urllib.parse.urlencode({"id": pos[0]}), timeout=60)
+        res = need_ok(st, res, "pc result")
+        if res.get("pending"):
+            raise ToolError(f"{pos[0]}: {res.get('output')}")
+        return ("" if res.get("ok") else "FAILED: ") + str(res.get("output") or "").rstrip()
+    if len(pos) != 1:
+        raise ToolError(PC_USAGE)
+    target = pos[0]
+    if sub == "ls":
+        return str(_remote_call(dev, shown, "fs-list", {"path": target}).get("output") or "").rstrip()
+    if sub == "rm":
+        return str(_remote_call(dev, shown, "fs-delete", {"path": target}).get("output") or "").rstrip()
+    if sub == "read":
+        a = {"path": target}
+        if o["bytes"]:
+            try:
+                a["max_bytes"] = int(o["bytes"])
+            except ValueError:
+                raise ToolError("--bytes must be a number")
+        res = _remote_call(dev, shown, "fs-read", a)
+        try:
+            d = json.loads(str(res.get("output") or ""))
+        except ValueError:
+            raise ToolError("read: the computer's answer is not readable")
+        head = (f"{d.get('path')} ({d.get('size')} bytes{', first ' + str(d.get('returned')) + ' bytes only' if d.get('truncated') else ''}"
+                f", {d.get('encoding')})")
+        if d.get("encoding") == "base64":
+            return head + "\nbinary file, base64 follows:\n" + str(d.get("content") or "")
+        return head + "\n" + str(d.get("content") or "")
+    if sub == "write":
+        if not o["from"]:
+            raise ToolError(PC_USAGE)
+        src = Path(o["from"])
+        if not src.is_file():
+            raise ToolError(f"--from: no such file on asus: {src}")
+        raw = src.read_bytes()
+        try:
+            a = {"path": target, "content": raw.decode("utf-8"), "encoding": "text"}
+        except UnicodeDecodeError:
+            a = {"path": target, "content": base64.b64encode(raw).decode("ascii"), "encoding": "base64"}
+        return str(_remote_call(dev, shown, "fs-write", a).get("output") or "").rstrip()
+    if sub == "run":
+        t = 60
+        if o["timeout"]:
+            try:
+                t = int(o["timeout"])
+            except ValueError:
+                raise ToolError("--timeout must be a number of seconds (1-600)")
+        res = _remote_call(dev, shown, "run", {"command": target, "timeout_s": t}, wait_s=min(60, t + 20))
+        return str(res.get("output") or "").rstrip()
+    raise ToolError(PC_USAGE)
+
+
 def cmd_pc(args):
+    if len(args) >= 2 and args[1] in PC_REMOTE:
+        return cmd_pc_remote(args)
     if len(args) != 2 or args[1] not in ("pause", "resume"):
         if len(args) == 2:
             raise ToolError("not allowed")
-        raise ToolError("usage: pc <computer> pause|resume")
+        raise ToolError(PC_USAGE)
     owner_assistant_only(f"pc {args[1]}")
     dev, shown = _device_id_of(_computer(args[0]))
     paused = args[1] == "pause"

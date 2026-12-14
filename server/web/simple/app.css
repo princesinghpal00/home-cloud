@@ -107,6 +107,14 @@ summary { cursor: pointer; color: var(--muted); padding: 6px 0; }
 .msg { color: var(--muted); }
 .msg.ok { color: var(--green); }
 .msg.err { color: var(--red); }
+.switch { display: flex; gap: 8px; align-items: center; margin: 10px 0; cursor: pointer; }
+.switch.sub { margin-left: 24px; }
+.switch.sub.off { color: var(--muted); }
+.rlog { list-style: none; padding: 0; margin: 6px 0 0; max-height: 360px; overflow: auto; font-size: 13px; }
+.rlog li { padding: 6px 0; border-top: 1px solid var(--line); word-break: break-word; }
+.rlog .when { color: var(--muted); }
+.rlog .bad { color: var(--red); }
+.rlog .good { color: var(--green); }
 
 /* app tab placeholder (the app itself is drawn over this by the desktop app) */
 .app-wait { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); }
@@ -147,3 +155,18 @@ summary { cursor: pointer; color: var(--muted); padding: 6px 0; }
 .chat-note { color: var(--muted); font-size: 12.5px; margin: 6px 0; }
 .chat-empty { color: var(--muted); text-align: center; margin-top: 18vh; }
 .chat-empty .spark { font-size: 28px; display: block; margin-bottom: 8px; }
+/* a new chat asks which app it is about; queued messages and "Send now" (the owner, 2026-12-14) */
+.chat-pick { margin: 18px auto 0; max-width: 560px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px;
+  background: var(--card); color: var(--text); }
+.chat-pick-q { font-weight: 600; margin-bottom: 10px; }
+.chat-pick-row { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+.chat-pick-row button { height: 30px; padding: 0 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--tab); cursor: pointer; }
+.chat-pick-row button:hover { background: var(--tab-hover); }
+.chat-pick-row button.on { border-color: var(--accent); background: #1f2d44; }
+.chat-pick.need { border-color: var(--amber); animation: pick-flash 0.9s ease-out; }
+@keyframes pick-flash { 0% { box-shadow: 0 0 0 4px rgba(210, 153, 34, .55); } 100% { box-shadow: 0 0 0 0 rgba(210, 153, 34, 0); } }
+.chat-app { font-size: 12.5px; color: var(--muted); border: 1px solid var(--line); border-radius: 8px; padding: 4px 8px; white-space: nowrap; }
+.chat-app[hidden] { display: none; }
+#nowBtn[hidden] { display: none; }
+.msg-user.queued { opacity: .75; border-style: dashed; }
+.msg-user .queued-tag { display: block; margin-top: 4px; font-size: 11.5px; color: var(--amber); }

@@ -27,7 +27,9 @@ secret-masked), and every other field is kept unchanged. Nothing is rejected for
 """
 from __future__ import annotations
 
+import base64
 import copy
+import json
 import re
 import secrets as _secrets
 import threading
@@ -43,7 +45,23 @@ FOLDER_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 NAME_RE = re.compile(r"^[A-Za-z0-9._ -]{1,64}$")
 ACTIONS = ("ping", "diag", "rescan", "restart-sync", "pause-all", "resume-all", "start-sync",
            "send-rt-book",   # 2026-12-10 agent 1.0.2: copy the PC's Reverse Trading book (no tokens) to the server
-           "keep")           # v2 H12.2-H12.4 (hub\clouddrive.py): keep an entry on a PC / free up space (agent 2.0.0)
+           "keep",           # v2 H12.2-H12.4 (hub\clouddrive.py): keep an entry on a PC / free up space (agent 2.0.0)
+           "review",         # 2026-12-14 agent 2.0.12: answer "Review changes on this PC" (server-wins / keep-mine)
+           "fs-list", "fs-read", "fs-write", "fs-delete", "run")    # 2026-12-14 agent 2.0.12: remote access (below)
+# Remote access (owner request 2026-12-14): Claude in the app works on a PC from asus. Only through this queue (the
+# agent's own authenticated report channel, no new port); every one is logged (state\remote-actions.jsonl, the app's
+# Settings); a switch turns it off for all PCs or per PC (state\remote-access.json), and the agent refuses these too
+# when the hub's reply says off or when the PC has its own off-file. The agent refuses secrets, trading apps and
+# Syncthing's own files itself (agent.ps1 Test-HcRemotePath / Test-HcRemoteCommand).
+REMOTE_ACTIONS = ("fs-list", "fs-read", "fs-write", "fs-delete", "run")
+REMOTE_PATH_MAX = 1024
+REMOTE_READ_MAX = 180 * 1024           # raw bytes (base64 of binary content must fit the 256 KB result)
+REMOTE_WRITE_MAX = 1024 * 1024         # raw bytes of one fs-write
+REMOTE_RUN_MAX = 8000                  # characters of one command
+REMOTE_RUN_TIMEOUT_MAX = 600
+REMOTE_LOG_KEEP = 2000
+REVIEW_CHOICES = ("server-wins", "keep-mine")
+WIN_PATH_RE = re.compile(r"^[A-Za-z]:\\")
 STATES = ("idle", "syncing", "error", "paused", "needs_you", "starting")
 REPORT_MAX = 64 * 1024
 RESULT_BODY_MAX = 1024 * 1024
@@ -86,6 +104,43 @@ def scrub_lines(lines) -> list:
 
 def scrub_output(text: str) -> str:
     return "\n".join(scrub_lines(str(text).splitlines()))
+
+
+def scrub_file_text(text: str) -> str:
+    """fs-read results: a file's text must come back unchanged so it can be edited and written back, so no line is
+    dropped; only exact secret shapes (registered hub secrets, OANDA-style tokens, sk- keys) are masked. The agent
+    already refuses secret files (data\\, .env, keys, ...)."""
+    text = _hublog.mask(str(text))
+    for rx in _EXTRA_SECRET_RES[:2]:
+        text = rx.sub("[hidden]", text)
+    return text
+
+
+def clean_win_path(v) -> str:
+    """An absolute local Windows path (C:\\...), at most REMOTE_PATH_MAX characters, no control characters, no
+    device or UNC form, no alternate data streams. The agent checks it again (and what it is) on the PC."""
+    p = str(v or "").strip().replace("/", "\\")
+    if not p or len(p) > REMOTE_PATH_MAX or any(ord(c) < 32 for c in p):
+        raise ValueError("path must be an absolute path on the PC, like C:\\Users\\me\\file.txt")
+    if not WIN_PATH_RE.match(p) or ":" in p[2:] or any(c in p for c in '<>"|?*'):
+        raise ValueError("path must be an absolute path on the PC, like C:\\Users\\me\\file.txt")
+    if any(seg == ".." for seg in p.split("\\")):
+        raise ValueError("path must not contain ..")
+    return p
+
+
+def remote_summary(action: str, args: dict) -> str:
+    """What one remote action does, for the log the owner sees (never file contents)."""
+    a = args or {}
+    if action == "run":
+        return "run: " + str(a.get("command") or "")[:300]
+    if action == "fs-write":
+        n = len(a.get("content") or "")
+        return f"write {a.get('path')} ({n} characters, {a.get('encoding') or 'text'})"
+    if action == "review":
+        return f"review {a.get('folder')}: {a.get('choice')}"
+    verb = {"fs-list": "list", "fs-read": "read", "fs-delete": "move to the Recycle Bin"}.get(action, action)
+    return f"{verb} {a.get('path') or ''}".strip()
 
 
 def _s(v, n: int) -> str:
@@ -304,6 +359,9 @@ class Agents:
         self.file = Path(ctx.paths.state) / "agents.json"
         self.devices_file = Path(ctx.paths.devices_json)
         self.results_dir = Path(ctx.paths.state) / "agent-results"
+        self.remote_file = Path(ctx.paths.state) / "remote-access.json"
+        self.remote_log_file = Path(ctx.paths.state) / "remote-actions.jsonl"
+        self._remote_log_n = len(_state.read_jsonl(self.remote_log_file))
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
         self._recs: dict = {}
@@ -347,7 +405,10 @@ class Agents:
         except OSError:
             return {}
         if self._dev_cache[0] != key:
-            self._dev_cache = (key, load_devices(self.devices_file))
+            devs = load_devices(self.devices_file)
+            # A non-empty file that reads as no devices was most likely caught mid-write (Windows sharing violation,
+            # 2026-12-11): do not cache that, read it again next time. Caching it refused every agent until restart.
+            self._dev_cache = (key if (devs or st.st_size <= 2) else None, devs)
         return dict(self._dev_cache[1])
 
     def resolve(self, name_or_id) -> str | None:
@@ -483,7 +544,10 @@ class Agents:
                 self.log.exception("chat.open_questions failed")
         # the tray turns amber on open_questions > 0: a mass delete / an OK / a choice waiting on the dashboard counts
         oq += len(needs)
-        return {"ok": True, "open_questions": oq, "notify": notify, "actions": actions, "agent": self.agent_version()}
+        # remote access (2026-12-14): the agent refuses fs-*/run unless the hub's latest reply says it is on
+        remote_on = self.remote_allowed(dev)[0]
+        return {"ok": True, "open_questions": oq, "notify": notify, "actions": actions, "agent": self.agent_version(),
+                "remote_access": remote_on}
 
     def _engine_chat(self, pc: str, before: list, now: list) -> None:
         """One hub chat post when a PC starts or stops reporting a full trading engine (money-6). An "error" post
@@ -534,14 +598,34 @@ class Agents:
                         continue
                     label = str(f.get("label") or {"apps": "Apps", "files": "Files",
                                                      "rt": "Reverse Trading"}.get(str(fid), fid))
+                    # agent 2.0.12 reports the waiting file names (report "review": [{id, files: [{name, deleted}]}])
+                    names = []
+                    for rv in rep.get("review") or []:
+                        if isinstance(rv, dict) and str(rv.get("id")) == str(fid):
+                            for x in (rv.get("files") or [])[:15]:
+                                if isinstance(x, dict) and x.get("name"):
+                                    names.append(_s(x.get("name"), 200) + (" (deleted on this PC)" if x.get("deleted")
+                                                                            else ""))
+                    files_txt = (" Files: " + "; ".join(names) + ("; ..." if n > len(names) else "") + ".") if names \
+                        else ""
+                    body = {"device": dev, "folder": str(fid)}
                     cards.append({"key": f"review-{dev}-{fid}", "kind": "receive-only-review", "level": "amber",
                                   "title": f"{name}: changes on this PC in {label} wait for your review - use the "
                                            "tray menu Review changes",
                                   "text": f"{n} {'change' if n == 1 else 'changes'} on {name} in {label} differ from "
-                                          "the server and are not being sent. On " + name + ", right-click the round "
-                                          "Home Cloud icon by the clock > Review changes on this PC: keep this PC's "
-                                          "files, or let the server's copy win.",
-                                  "actions": [], "link": None})
+                                          "the server and are not being sent." + files_txt + " Choose here (or on "
+                                          f"{name}: tray icon > Review changes on this PC).",
+                                  "actions": [
+                                      {"label": "Let the server's copy win", "url": "/api/remote/review",
+                                       "body": dict(body, choice="server-wins"), "style": "",
+                                       "confirm": f"Undo {n} {'change' if n == 1 else 'changes'} on {name} in {label} "
+                                                  "and take the server's copy? Syncthing keeps the undone files in "
+                                                  f"the .stversions folder on {name}."},
+                                      {"label": "Keep this PC's files", "url": "/api/remote/review",
+                                       "body": dict(body, choice="keep-mine"), "style": "primary",
+                                       "confirm": f"Send {name}'s files in {label} to the server? Where the server "
+                                                  "also changed a file, both copies are kept."}],
+                                  "link": None})
         return cards
 
     def _urgent_needs(self) -> list:
@@ -603,9 +687,107 @@ class Agents:
                 if not FOLDER_ID_RE.match(folder):
                     raise ValueError("bad folder id")
                 return {"folder": folder}
+        if action == "review":
+            folder = str(args.get("folder") or "").strip()
+            choice = str(args.get("choice") or "").strip()
+            if not FOLDER_ID_RE.match(folder):
+                raise ValueError("bad folder id")
+            if choice not in REVIEW_CHOICES:
+                raise ValueError("bad choice (server-wins or keep-mine)")
+            if set(args) - {"folder", "choice"}:
+                raise ValueError("unknown arguments")
+            return {"folder": folder, "choice": choice}
+        if action in ("fs-list", "fs-read", "fs-write", "fs-delete"):
+            allowed = {"path"} | ({"max_bytes"} if action == "fs-read" else set()) | \
+                ({"content", "encoding"} if action == "fs-write" else set())
+            if set(args) - allowed:
+                raise ValueError("unknown arguments")
+            out = {"path": clean_win_path(args.get("path"))}
+            if action == "fs-read":
+                mb = args.get("max_bytes", REMOTE_READ_MAX)
+                if isinstance(mb, bool) or not isinstance(mb, int) or not 1 <= mb <= REMOTE_READ_MAX:
+                    raise ValueError(f"max_bytes must be 1..{REMOTE_READ_MAX}")
+                out["max_bytes"] = mb
+            if action == "fs-write":
+                enc = str(args.get("encoding") or "text")
+                content = args.get("content")
+                if enc not in ("text", "base64") or not isinstance(content, str):
+                    raise ValueError("content must be a string, encoding text or base64")
+                if enc == "base64":
+                    try:
+                        raw = base64.b64decode(content, validate=True)
+                    except (ValueError, TypeError):
+                        raise ValueError("content is not valid base64")
+                    size = len(raw)
+                else:
+                    size = len(content.encode("utf-8"))
+                if size > REMOTE_WRITE_MAX:
+                    raise ValueError(f"the file is too big (at most {REMOTE_WRITE_MAX // 1024} KB at a time)")
+                out.update(content=content, encoding=enc)
+            return out
+        if action == "run":
+            if set(args) - {"command", "timeout_s"}:
+                raise ValueError("unknown arguments")
+            cmd = args.get("command")
+            if not isinstance(cmd, str) or not cmd.strip() or len(cmd) > REMOTE_RUN_MAX or "\x00" in cmd:
+                raise ValueError(f"command must be 1..{REMOTE_RUN_MAX} characters")
+            t = args.get("timeout_s", 60)
+            if isinstance(t, bool) or not isinstance(t, int) or not 1 <= t <= REMOTE_RUN_TIMEOUT_MAX:
+                raise ValueError(f"timeout_s must be 1..{REMOTE_RUN_TIMEOUT_MAX}")
+            return {"command": cmd, "timeout_s": t}
         return {}
 
-    def queue(self, device_id, action, args=None) -> str:
+    # ---- remote access (2026-12-14) ----
+    def remote_settings(self) -> dict:
+        d = _state.read_json(self.remote_file, default=None)
+        d = d if isinstance(d, dict) else {}
+        pcs = d.get("pcs") if isinstance(d.get("pcs"), dict) else {}
+        return {"enabled": d.get("enabled", True) is not False,
+                "pcs": {str(k).upper(): bool(v) for k, v in pcs.items() if DEVICE_ID_RE.match(str(k).upper())}}
+
+    def set_remote(self, enabled=None, device=None, pc_enabled=None, by: str = "") -> dict:
+        with self._lock:
+            s = self.remote_settings()
+            if enabled is not None:
+                s["enabled"] = bool(enabled)
+            if device is not None:
+                dev = self.resolve(device)
+                if dev is None:
+                    raise KeyError(f"unknown device {device}")
+                s["pcs"][dev] = bool(pc_enabled)
+            _state.write_json_atomic(self.remote_file, {"schema": 1, "enabled": s["enabled"], "pcs": s["pcs"]})
+        what = (f"all PCs {'on' if enabled else 'off'}" if enabled is not None else
+                f"{self._name(self.resolve(device))} {'on' if pc_enabled else 'off'}")
+        self.remote_log_add({"event": "setting", "what": f"remote access: {what}", "by": by or "owner"})
+        self.log.info("remote access setting changed: %s (by %s)", what, by or "owner")
+        return s
+
+    def remote_allowed(self, dev: str) -> tuple:
+        s = self.remote_settings()
+        if not s["enabled"]:
+            return False, "remote access is switched off for all computers (Home Cloud app: Settings)"
+        if s["pcs"].get(str(dev).upper(), True) is False:
+            return False, f"remote access is switched off for {self._name(dev)} (Home Cloud app: Settings)"
+        return True, ""
+
+    def remote_log_add(self, entry: dict) -> None:
+        e = dict(entry, at=self.clock())
+        try:
+            _state.append_jsonl(self.remote_log_file, e)
+            with self._lock:
+                self._remote_log_n += 1
+                if self._remote_log_n > REMOTE_LOG_KEEP * 2:      # keep the file small: the newest REMOTE_LOG_KEEP
+                    rows = _state.read_jsonl(self.remote_log_file, limit=REMOTE_LOG_KEEP)
+                    _state.write_text_atomic(self.remote_log_file, "".join(
+                        json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
+                    self._remote_log_n = len(rows)
+        except OSError as ex:
+            self.log.warning("could not write the remote access log: %s", ex)
+
+    def remote_log(self, limit: int = 100) -> list:
+        return list(reversed(_state.read_jsonl(self.remote_log_file, limit=max(1, min(int(limit), 500)))))
+
+    def queue(self, device_id, action, args=None, by: str = "") -> str:
         action = str(action or "").strip()
         if action not in ACTIONS:
             raise ValueError(f"action not allowed: {action}")
@@ -613,14 +795,23 @@ class Agents:
         if dev is None:
             raise KeyError(f"unknown device {device_id}")
         clean = self.clean_args(action, args)
+        if action in REMOTE_ACTIONS:
+            ok, why = self.remote_allowed(dev)
+            if not ok:
+                self.remote_log_add({"event": "refused", "device_id": dev, "pc": self._name(dev), "action": action,
+                                     "summary": remote_summary(action, clean), "by": by or "?", "why": why})
+                raise PermissionError(why)
         aid = "a-" + _secrets.token_hex(6)
         now = self.clock()
         with self._cond:
             self._expire(now)
             self._actions[aid] = {"id": aid, "device_id": dev, "action": action, "args": clean,
-                                  "queued_at": now, "sent_at": None, "result": None}
+                                  "queued_at": now, "sent_at": None, "result": None, "by": by or ""}
             self._pending.setdefault(dev, []).append(aid)
-        self.log.info("queued %s for %s (%s)", action, self._name(dev), aid)
+        self.log.info("queued %s for %s (%s)%s", action, self._name(dev), aid, f" by {by}" if by else "")
+        if action in REMOTE_ACTIONS or action == "review":
+            self.remote_log_add({"event": "queued", "id": aid, "device_id": dev, "pc": self._name(dev),
+                                 "action": action, "summary": remote_summary(action, clean), "by": by or "?"})
         return aid
 
     def _expire(self, now: float) -> None:
@@ -660,17 +851,23 @@ class Agents:
         output = "" if output is None else str(output)
         if len(output) > RESULT_OUTPUT_MAX:
             output = output[:RESULT_OUTPUT_MAX] + "\n[output cut at 256 KB]"
-        output = scrub_output(output)
         now = self.clock()
-        res = {"ok": bool(body.get("ok")), "output": output, "at": now, "device_id": dev}
         with self._cond:
             a = self._actions.get(aid)
             if a is None or a["device_id"] != dev:
                 self.log.info("result for unknown action %s from %s ignored", aid[:40], self._name(dev))
                 return {"ok": True, "known": False}
-            res["action"] = a["action"]
+            # a file read comes back whole (only exact secret shapes masked); everything else gets the line filter
+            output = scrub_file_text(output) if a["action"] == "fs-read" else scrub_output(output)
+            res = {"ok": bool(body.get("ok")), "output": output, "at": now, "device_id": dev, "action": a["action"]}
             a["result"] = res
             self._cond.notify_all()
+        if a["action"] in REMOTE_ACTIONS or a["action"] == "review":
+            first = output.strip().splitlines()[0][:300] if output.strip() else ""
+            self.remote_log_add({"event": "result", "id": aid, "device_id": dev, "pc": self._name(dev),
+                                 "action": a["action"], "summary": remote_summary(a["action"], a.get("args") or {}),
+                                 "by": a.get("by") or "?", "ok": res["ok"],
+                                 "result": first if a["action"] != "fs-read" else f"{len(output)} characters"})
         if a["action"] == "diag":
             try:
                 _state.write_json_atomic(self.results_dir / f"{dev}.json", dict(res, id=aid))
@@ -731,6 +928,51 @@ class Agents:
         @web.route("POST", "/api/agent/result", max_body=RESULT_BODY_MAX)
         def result(req):
             return 200, self.record_result(json_body(req))
+
+        # ---- remote access (2026-12-14): the app's review buttons and its Settings switch ----
+        @web.route("POST", "/api/remote/review", max_body=4096)
+        def remote_review(req):
+            body = json_body(req)
+            try:
+                aid = self.queue(body.get("device"), "review",
+                                 {"folder": body.get("folder"), "choice": body.get("choice")}, by="owner (app)")
+            except ValueError as e:
+                raise HttpError(400, str(e))
+            except KeyError:
+                raise HttpError(404, "unknown computer")
+            res = self.wait_result(aid, 25)
+            if res is None:
+                return 200, {"ok": True, "id": aid, "pending": True,
+                             "text": "Sent. The computer does it the next time it checks in (every 15 s)."}
+            if not res.get("ok"):
+                raise HttpError(409, "the computer answered: " + str(res.get("output") or "failed")[:300])
+            return 200, {"ok": True, "id": aid, "text": str(res.get("output") or "done")[:300]}
+
+        @web.route("GET", "/api/remote")
+        def remote_get(req):
+            s = self.remote_settings()
+            pcs = [{"device_id": v["device_id"], "name": v["name"], "computer": v.get("computer"),
+                    "enabled": s["pcs"].get(v["device_id"], True)} for v in self.list()]
+            try:
+                limit = int((req.get("query") or {}).get("limit") or 100)
+            except (TypeError, ValueError):
+                limit = 100
+            return 200, {"ok": True, "enabled": s["enabled"], "pcs": pcs, "log": self.remote_log(limit)}
+
+        @web.route("POST", "/api/remote/settings", max_body=4096)
+        def remote_set(req):
+            body = json_body(req)
+            try:
+                if "device" in body:
+                    self.set_remote(device=body.get("device"), pc_enabled=bool(body.get("enabled")),
+                                    by="owner (app)")
+                elif isinstance(body.get("enabled"), bool):
+                    self.set_remote(enabled=body["enabled"], by="owner (app)")
+                else:
+                    raise HttpError(400, "enabled (true/false) is required")
+            except KeyError:
+                raise HttpError(404, "unknown computer")
+            return remote_get(req)
 
         @web.route("GET", "/api/agents")
         def agents(req):

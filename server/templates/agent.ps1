@@ -73,11 +73,20 @@ param(
 )
 
 # The hub (hub.py init) reads the version from this exact line.
-$script:AgentVersion = '2.0.11'
+$script:AgentVersion = '2.0.12'
 
 # ------------------------------------------------------------------------------------------------ constants
 $script:HcSecretPattern = '(?i)apikey|api-key|password|token|secret'
-$script:HcAllowedActions = @('ping', 'diag', 'rescan', 'restart-sync', 'pause-all', 'resume-all', 'start-sync', 'send-rt-book', 'keep')
+$script:HcAllowedActions = @('ping', 'diag', 'rescan', 'restart-sync', 'pause-all', 'resume-all', 'start-sync', 'send-rt-book', 'keep', 'review', 'fs-list', 'fs-read', 'fs-write', 'fs-delete', 'run')
+# 2.0.12 remote access (owner request 2026-12-14): Claude in the Home Cloud app works on this PC through the hub.
+# Refused HERE, whatever the hub sends: when the hub's latest reply did not say remote_access=true, when the file
+# <agent home>\remote-access-off exists on this PC, and for secrets, trading apps and Syncthing's own files.
+$script:HcRemoteActions = @('fs-list', 'fs-read', 'fs-write', 'fs-delete', 'run')
+$script:HcRemoteReadMax = 184320       # raw bytes of one fs-read (the base64 of a binary file fits the 256 KB result)
+$script:HcRemoteWriteMax = 1048576     # raw bytes of one fs-write
+$script:HcRemoteListMax = 2000         # entries of one fs-list
+$script:HcRemoteRunMaxS = 600
+$script:HcRemoteRunOutMax = 200000     # characters of a run's output (stdout + stderr)
 $script:HcStateIntervalS = 3
 $script:HcKeeperIntervalS = 10
 $script:HcReportIntervalS = 15
@@ -1369,10 +1378,22 @@ function Get-HcRoReview {
     param($Snap)
     $out = New-Object System.Collections.Generic.List[object]
     if ($null -eq $Snap -or -not $Snap.running -or $Snap.rest_error) { return }
+    # 2.0.12 (desktop-galdt6a, 2026-12-14): the review used to show only while the folder was "settled", which needs
+    # the connection to asus. When that dropped for a while (a Syncthing restart, Wi-Fi) the tray item vanished
+    # although the hub's card still asked for it. Now a review that was due once stays until the folder is clean
+    # (ro_seen), as long as nothing is still arriving and the folder works.
+    $seen = $null
+    if ($script:Hc -and $script:Hc.ro_seen) { $seen = $script:Hc.ro_seen }
     foreach ($f in @($Snap.folders)) {
-        if ($null -eq $f -or [string]$f.folder_type -ne 'receiveonly' -or [int64]$f.ro_changed -le 0) { continue }
-        if (-not (Test-HcRoSettled $f $Snap)) { continue }
-        $out.Add(@{ id = [string]$f.id; label = [string]$f.label; changes = [int64]$f.ro_changed })
+        if ($null -eq $f -or [string]$f.folder_type -ne 'receiveonly') { continue }
+        $id = [string]$f.id
+        if ([int64]$f.ro_changed -le 0) { if ($seen) { $seen.Remove($id) }; continue }
+        $due = Test-HcRoSettled $f $Snap
+        if ($due -and $seen) { $seen[$id] = $true }
+        if (-not $due -and $seen -and $seen.ContainsKey($id) -and -not [bool]$f.paused -and -not [string]$f.error -and
+            [int64]$f.need_files -le 0 -and [int64]$f.pull_errors -le 0 -and [string]$f.state -eq 'idle') { $due = $true }
+        if (-not $due) { continue }
+        $out.Add(@{ id = $id; label = [string]$f.label; changes = [int64]$f.ro_changed })
     }
     return $out.ToArray()
 }
@@ -2089,12 +2110,13 @@ function New-HcReport {
 function Read-HcHubReply {
     param($Response)
     $r = @{ kind = 'fail'; status = [int]$Response.status; error = ''; open_questions = [int64]0
-        notify = @(); actions = @(); agent = $null }
+        notify = @(); actions = @(); agent = $null; remote_access = $false }
     if ($Response.status -eq 200) {
         $j = $null
         try { $j = ConvertFrom-HcJsonText $Response.body } catch { }
         if ($j -is [System.Collections.IDictionary] -and $j['ok'] -ne $false) {
             $r.kind = 'ok'
+            $r.remote_access = ($j['remote_access'] -eq $true)     # 2.0.12: only an explicit true allows remote access
             try { $r.open_questions = [int64]$j['open_questions'] } catch { }
             if ($null -ne $j['notify']) { $r.notify = @($j['notify']) }
             if ($null -ne $j['actions']) { $r.actions = @($j['actions']) }
@@ -2536,6 +2558,13 @@ function Invoke-HcAction {
             'start-sync' { return (Invoke-HcStartSync -Cfg $cfg) }
             'send-rt-book' { return (Send-HcRtBook -Cfg $cfg) }
             'keep' { return (Invoke-HcActionKeep -Cfg $cfg -A $actionArgs) }
+            'review' { return (Invoke-HcActionReview -Cfg $cfg -A $actionArgs) }
+            { $script:HcRemoteActions -ccontains $_ } {
+                $r = Invoke-HcRemoteAction -Name $name -A $actionArgs
+                Write-HcLog ('Remote access: {0} -> {1}' -f (Get-HcRemoteSummary -Name $name -A $actionArgs),
+                        $(if ($r.job) { 'started' } elseif ($r.ok) { 'done' } else { 'refused/failed: ' + (Limit-HcText ([string]$r.output) 200) }))
+                return $r
+            }
         }
     } catch {
         return @{ ok = $false; output = ('action failed: ' + (Get-HcShortError $_)) }
@@ -2609,6 +2638,322 @@ function Send-HcActionResult {
     }
     $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes((ConvertTo-HcJson $body))
     return (Invoke-HcHubHttp -Cfg $Cfg -Method POST -Path 'api/agent/result' -Body $bytes -TimeoutMs 15000)
+}
+
+# ------------------------------------------------------------------------------------------------ remote access (2.0.12)
+
+function Invoke-HcActionReview {
+    <# the hub's "review" action (the app's buttons / Claude in the app): server-wins = 'S', keep-mine = 'M' #>
+    param($Cfg, $A)
+    $folder = ''; $choice = ''
+    if ($A -is [System.Collections.IDictionary]) { $folder = [string]$A['folder']; $choice = [string]$A['choice'] }
+    if ($folder -notmatch '^[A-Za-z0-9._-]{1,64}$') { return @{ ok = $false; output = 'bad folder id' } }
+    $c = ''
+    if ($choice -ceq 'server-wins') { $c = 'S' } elseif ($choice -ceq 'keep-mine') { $c = 'M' }
+    if (-not $c) { return @{ ok = $false; output = 'the choice must be server-wins or keep-mine' } }
+    $r = Invoke-HcReviewCommand -Cfg $Cfg -Folder $folder -Choice $c
+    Write-HcLog ('Review of {0} answered from the hub ({1}): {2}' -f $folder, $choice, $r.output)
+    return $r
+}
+
+function Get-HcRemoteSummary {
+    <# what a remote action does, for this PC's log (never file contents) #>
+    param([string]$Name, $A)
+    $p = ''; if ($A -is [System.Collections.IDictionary]) { $p = [string]$A['path'] }
+    switch ($Name) {
+        'run' { return ('run: ' + (Limit-HcText ([string]$A['command']) 200)) }
+        'fs-write' { return ('write ' + $p) }
+        'fs-delete' { return ('move to the Recycle Bin: ' + $p) }
+        'fs-read' { return ('read ' + $p) }
+        'fs-list' { return ('list ' + $p) }
+    }
+    return $Name
+}
+
+function Get-HcRemoteOff {
+    <# '' when remote access is on; else why it is off (the hub's switch, or this PC's own off-file) #>
+    $off = Join-Path $script:HcPaths.Home 'remote-access-off'
+    if ([System.IO.File]::Exists($off)) { return ('remote access is switched off on this PC (the file ' + $off + ' exists)') }
+    if (-not ($script:Hc -and $script:Hc.remote_ok)) { return 'remote access is switched off in the Home Cloud app (Settings)' }
+    return ''
+}
+
+function Resolve-HcRemotePath {
+    <# @{ ok; path; why }: an absolute local path (C:\...), normalised; no UNC/device form, no alternate data stream,
+       no wildcard, no '..', and no junction or symbolic link on the way (they could lead into a refused folder) #>
+    param([string]$Path)
+    $p = ([string]$Path).Replace('/', '\').Trim()
+    $bad = @{ ok = $false; path = ''; why = 'the path must be an absolute path on this PC, like C:\Users\me\file.txt' }
+    if (-not $p -or $p.Length -gt 1024 -or $p -notmatch '^[A-Za-z]:\\' -or $p.Substring(2).Contains(':') -or $p -match '[\x00-\x1f<>"|?*]') { return $bad }
+    if (@($p.Split('\') | Where-Object { $_ -eq '..' }).Count -gt 0) { return $bad }
+    try { $full = [System.IO.Path]::GetFullPath($p) } catch { return $bad }
+    if ($full -notmatch '^[A-Za-z]:\\') { return $bad }
+    $full = $full.TrimEnd('\'); if ($full.Length -eq 2) { $full += '\' }
+    $cur = $full.Substring(0, 3)
+    foreach ($seg in @($full.Substring(3).Split([char[]]@('\'), [System.StringSplitOptions]::RemoveEmptyEntries))) {
+        $cur = Join-Path $cur $seg
+        try {
+            $attr = [System.IO.File]::GetAttributes($cur)
+            if (($attr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                # cloud placeholders (OneDrive) are reparse points too, but files, not folders; folders on the way are refused
+                if (($attr -band [System.IO.FileAttributes]::Directory) -ne 0) {
+                    return @{ ok = $false; path = $full; why = ('refused: ' + $cur + ' is a junction or link (it could lead anywhere)') }
+                }
+            }
+        } catch [System.IO.FileNotFoundException] { break } catch [System.IO.DirectoryNotFoundException] { break } catch { break }
+    }
+    return @{ ok = $true; path = $full; why = '' }
+}
+
+function Get-HcRemoteRefusal {
+    <#
+        Why this PC refuses a remote action on $Full ('' = allowed). $Mode: list | read | write | delete.
+        Never: secrets (any app's data\ folder, .env, keys, tokens, passwords, hanko.json, config.json, browser and
+        Windows credential stores, ssh/gpg/cloud keys), this agent's own folder (Syncthing's keys, client.json), Syncthing's
+        own files (.stfolder .stignore .stkeep .stglobalignore .stversions ~syncthing~); never changing a trading app
+        (Reverse Trading, Hankotrade, Trading View Copy) or Windows itself.
+    #>
+    param([string]$Full, [string]$Mode)
+    $segs = @($Full.Split([char[]]@('\'), [System.StringSplitOptions]::RemoveEmptyEntries))
+    $leaf = ''; if ($segs.Count -gt 1) { $leaf = $segs[-1] }
+    $agentHome = [string]$script:HcPaths.Home
+    if ($agentHome -and ($Full -ieq $agentHome.TrimEnd('\') -or $Full.StartsWith($agentHome.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase))) {
+        return 'refused: the Home Cloud agent''s own folder (Syncthing keys, client.json, the agent itself)'
+    }
+    foreach ($s in $segs) {
+        if ($s -ieq 'data') { return 'refused: an app''s data folder (it holds account tokens and keys)' }
+        if ($s -match '^(?i)\.(ssh|gnupg|aws|azure|kube|docker)$') { return 'refused: a folder with keys' }
+        if ($s -match '^(?i)(\.stfolder|\.stversions|\.stignore|\.stkeep|\.stglobalignore)$' -or $s -match '(?i)~syncthing~|^\.syncthing\.') {
+            return 'refused: Syncthing''s own files are never touched'
+        }
+        if ($s -match '^(?i)(HankotradeApp|syncthing-home)$') { return 'refused: a folder with account keys' }
+    }
+    if ($Full -match '(?i)\\Microsoft\\(Credentials|Protect|Vault|Crypto|SystemCertificates)(\\|$)') { return 'refused: Windows'' own key and password store' }
+    if ($leaf -and $Mode -ne 'list') {
+        if ($leaf -match '(?i)^\.env(\..*)?$|\.(pem|key|pfx|p12|kdbx|ppk|gpg|asc|jks|keystore)$|^id_(rsa|dsa|ecdsa|ed25519)|token|secret|passw|apikey|api[-_]key|credential|^(hanko|config|client|logins)\.json$|^(login data|cookies|web data|local state|key[34]\.db|cert9\.db)$') {
+            return 'refused: this file may hold a secret (key, token, password)'
+        }
+    }
+    if ($Mode -eq 'write' -or $Mode -eq 'delete') {
+        foreach ($s in $segs) {
+            if ($s -match '(?i)reverse trading|hankotrade|trading view copy') {
+                return 'refused: trading app files are only changed on asus (Home Cloud deploys them)'
+            }
+        }
+        $win = [string]$env:windir
+        foreach ($sys in @($win, [string]$env:ProgramFiles, [string]${env:ProgramFiles(x86)}, [string]$env:ProgramData)) {
+            if ($sys -and ($Full -ieq $sys -or $Full.StartsWith($sys.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase))) {
+                return 'refused: Windows and installed programs are not changed this way'
+            }
+        }
+    }
+    if ($Mode -eq 'delete') {
+        if ($segs.Count -le 2) { return 'refused: a drive or a top-level folder is never removed' }
+        $up = [string]$env:USERPROFILE
+        if ($up -and $Full -ieq $up.TrimEnd('\')) { return 'refused: the user''s own profile folder is never removed' }
+        foreach ($k in @('Desktop', 'MyDocuments', 'MyPictures', 'MyMusic', 'MyVideos')) {
+            $kf = [Environment]::GetFolderPath($k)
+            if ($kf -and $Full -ieq $kf.TrimEnd('\')) { return ('refused: the whole ' + $k + ' folder is never removed') }
+        }
+    }
+    return ''
+}
+
+function Test-HcRemoteCommand {
+    <# '' = the command may run; else why not. A command line can be written in endless ways, so this only stops the
+       plain mentions (trading apps and engines, secrets, Syncthing's files, this agent); the real limits are the
+       hub's switch, the log, and that only Claude in the app (on the owner's request) can send one. #>
+    param([string]$Command)
+    if ($Command -match '(?i)reverse trading|hankotrade|trading view copy|oanda|acttrader|app\.supervisor|engine\.py|clientmode') { return 'refused: commands about the trading apps or their engines are not run remotely' }
+    if ($Command -match '(?i)\\data\\|config\.json|hanko\.json|client\.json|\.env\b|apikey|api[-_]key|token|secret|passw|credential|\.pem\b|\.key\b|\.ssh|Get-Credential|ConvertFrom-SecureString|cmdkey|vaultcmd|mimikatz') { return 'refused: the command touches secrets (tokens, keys, passwords, data folders)' }
+    if ($Command -match '(?i)\.stfolder|\.stignore|\.stkeep|\.stglobalignore|\.stversions|~syncthing~|syncthing-home|HomeCloudAgent') { return 'refused: Syncthing''s own files and the Home Cloud agent are not changed remotely' }
+    if ($Command -match '(?i)(Stop-Process|taskkill|kill|spps|Stop-Service|sc(\.exe)?\s+stop)\b[^\r\n]*syncthing|syncthing[^\r\n]*\|\s*(Stop-Process|spps|kill)\b') { return 'refused: Syncthing is restarted with the agent''s own restart-sync action, not by a command' }
+    return ''
+}
+
+function Invoke-HcRemoteAction {
+    <# fs-list / fs-read / fs-write / fs-delete / run. Returns @{ ok; output } (run: @{ ok; output; job }) #>
+    param([string]$Name, $A)
+    $off = Get-HcRemoteOff
+    if ($off) { return @{ ok = $false; output = $off } }
+    if (-not ($A -is [System.Collections.IDictionary])) { $A = @{} }
+    if ($Name -eq 'run') { return (Start-HcRunJob -A $A) }
+    $rp = Resolve-HcRemotePath ([string]$A['path'])
+    if (-not $rp.ok) { return @{ ok = $false; output = $rp.why } }
+    $full = $rp.path
+    $mode = @{ 'fs-list' = 'list'; 'fs-read' = 'read'; 'fs-write' = 'write'; 'fs-delete' = 'delete' }[$Name]
+    $why = Get-HcRemoteRefusal -Full $full -Mode $mode
+    if ($why) { return @{ ok = $false; output = $why } }
+    switch ($Name) {
+        'fs-list' { return (Invoke-HcRemoteList $full) }
+        'fs-read' { return (Invoke-HcRemoteRead $full $A['max_bytes']) }
+        'fs-write' { return (Invoke-HcRemoteWrite $full $A) }
+        'fs-delete' {
+            if (-not (Test-HcPathExists $full)) { return @{ ok = $false; output = ('not found: ' + $full) } }
+            Move-HcToRecycleBin $full
+            return @{ ok = $true; output = ('moved to the Recycle Bin: ' + $full) }
+        }
+    }
+    return @{ ok = $false; output = 'action not allowed' }
+}
+
+function Invoke-HcRemoteList {
+    param([string]$Full)
+    if (-not [System.IO.Directory]::Exists($Full)) {
+        if ([System.IO.File]::Exists($Full)) { $fi = New-Object System.IO.FileInfo $Full; return @{ ok = $true; output = ('file  {0,14}  {1}  {2}' -f $fi.Length, $fi.LastWriteTime.ToString('yyyy-MM-dd HH:mm'), $Full) } }
+        return @{ ok = $false; output = ('not found: ' + $Full) }
+    }
+    $lines = New-Object System.Collections.Generic.List[string]
+    $lines.Add(('{0}' -f $Full))
+    $n = 0
+    $di = New-Object System.IO.DirectoryInfo $Full
+    foreach ($e in $di.EnumerateFileSystemInfos()) {
+        $n++
+        if ($n -gt $script:HcRemoteListMax) { $lines.Add(('... more than {0} entries; list a subfolder' -f $script:HcRemoteListMax)); break }
+        $isDir = (($e.Attributes -band [System.IO.FileAttributes]::Directory) -ne 0)
+        $mark = ''
+        $isLink = (($e.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+        if ($isLink -and $isDir) { $mark = '  (junction/link)' }
+        elseif (Get-HcRemoteRefusal -Full $e.FullName -Mode 'read') { $mark = '  (protected)' }
+        if ($isDir) { $lines.Add(('dir   {0,14}  {1}  {2}\{3}' -f '', $e.LastWriteTime.ToString('yyyy-MM-dd HH:mm'), $e.Name, $mark)) }
+        else { $lines.Add(('file  {0,14}  {1}  {2}{3}' -f ([System.IO.FileInfo]$e).Length, $e.LastWriteTime.ToString('yyyy-MM-dd HH:mm'), $e.Name, $mark)) }
+    }
+    return @{ ok = $true; output = ($lines -join "`n") }
+}
+
+function Invoke-HcRemoteRead {
+    param([string]$Full, $MaxBytes)
+    if (-not [System.IO.File]::Exists($Full)) { return @{ ok = $false; output = ('not a file: ' + $Full) } }
+    $max = $script:HcRemoteReadMax
+    try { if ($null -ne $MaxBytes -and [int64]$MaxBytes -ge 1 -and [int64]$MaxBytes -lt $max) { $max = [int]$MaxBytes } } catch { }
+    $fs = [System.IO.File]::Open($Full, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+    try {
+        $size = $fs.Length
+        $buf = New-Object byte[] ([int][Math]::Min([int64]$max, $size))
+        $got = 0
+        while ($got -lt $buf.Length) { $k = $fs.Read($buf, $got, $buf.Length - $got); if ($k -le 0) { break }; $got += $k }
+    } finally { $fs.Dispose() }
+    if ($got -lt $buf.Length) { $b2 = New-Object byte[] $got; [Array]::Copy($buf, $b2, $got); $buf = $b2 }
+    $enc = 'text'; $content = ''
+    if ([Array]::IndexOf($buf, [byte]0) -ge 0) { $enc = 'base64' }
+    else {
+        try {
+            $off = 0; if ($buf.Length -ge 3 -and $buf[0] -eq 0xEF -and $buf[1] -eq 0xBB -and $buf[2] -eq 0xBF) { $off = 3 }
+            $content = (New-Object System.Text.UTF8Encoding($false, $true)).GetString($buf, $off, $buf.Length - $off)
+        } catch { $enc = 'base64' }
+    }
+    if ($enc -eq 'base64') { $content = [Convert]::ToBase64String($buf) }
+    $o = [ordered]@{ path = $Full; size = [int64]$size; returned = [int64]$buf.Length; truncated = ([int64]$buf.Length -lt [int64]$size)
+        encoding = $enc; modified = [System.IO.File]::GetLastWriteTime($Full).ToString('yyyy-MM-dd HH:mm:ss'); content = $content }
+    return @{ ok = $true; output = (ConvertTo-HcJson $o) }
+}
+
+function Invoke-HcRemoteWrite {
+    <# writes the whole file: the new content goes to a temp file next to it, the old version (if any) to the Recycle
+       Bin, then the temp file takes its place. The folder must exist. #>
+    param([string]$Full, $A)
+    $enc = [string]$A['encoding']; if (-not $enc) { $enc = 'text' }
+    $content = [string]$A['content']
+    if ($enc -eq 'base64') { try { $bytes = [Convert]::FromBase64String($content) } catch { return @{ ok = $false; output = 'content is not valid base64' } } }
+    elseif ($enc -eq 'text') { $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($content) }
+    else { return @{ ok = $false; output = 'encoding must be text or base64' } }
+    if ($bytes.Length -gt $script:HcRemoteWriteMax) { return @{ ok = $false; output = 'the file is too big for one write' } }
+    $dir = [System.IO.Path]::GetDirectoryName($Full)
+    if (-not $dir -or -not [System.IO.Directory]::Exists($dir)) { return @{ ok = $false; output = ('the folder does not exist: ' + $dir) } }
+    if ([System.IO.Directory]::Exists($Full)) { return @{ ok = $false; output = ('a folder has that name: ' + $Full) } }
+    $tmp = Join-Path $dir ('.hc-write-' + [guid]::NewGuid().ToString('N') + '.tmp')
+    [System.IO.File]::WriteAllBytes($tmp, $bytes)
+    $old = [System.IO.File]::Exists($Full)
+    try {
+        if ($old) { Move-HcToRecycleBin $Full }
+        [System.IO.File]::Move($tmp, $Full)
+    } catch {
+        try { if ([System.IO.File]::Exists($tmp)) { [System.IO.File]::Delete($tmp) } } catch { }
+        throw
+    }
+    return @{ ok = $true; output = ('wrote {0} bytes to {1}{2}' -f $bytes.Length, $Full, $(if ($old) { '; the old version is in the Recycle Bin' } else { ' (new file)' })) }
+}
+
+function Start-HcRunJob {
+    <# a remote PowerShell command as the signed-in user, hidden, with a timeout; the answer is posted when it ends
+       (Step-HcRunJobs), so this agent keeps reporting while it runs #>
+    param($A)
+    $cmd = [string]$A['command']
+    if (-not $cmd.Trim() -or $cmd.Length -gt 8000) { return @{ ok = $false; output = 'the command must be 1-8000 characters' } }
+    $why = Test-HcRemoteCommand $cmd
+    if ($why) { return @{ ok = $false; output = $why } }
+    $t = 60; try { $t = [int]$A['timeout_s'] } catch { }
+    if ($t -lt 1) { $t = 60 }; if ($t -gt $script:HcRemoteRunMaxS) { $t = $script:HcRemoteRunMaxS }
+    $dir = Join-Path $script:HcPaths.Home 'remote-run'
+    [void][System.IO.Directory]::CreateDirectory($dir)
+    $id = [guid]::NewGuid().ToString('N')
+    $outF = Join-Path $dir ($id + '.out.txt'); $errF = Join-Path $dir ($id + '.err.txt')
+    $psF = Join-Path $dir ($id + '.ps1')
+    # the command goes into a script file (UTF-8 with BOM, so PowerShell 5.1 reads any characters), run with -File
+    $body = '$ProgressPreference=''SilentlyContinue''; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $OutputEncoding=[Console]::OutputEncoding' + "`r`n" + $cmd + "`r`n"
+    [System.IO.File]::WriteAllText($psF, $body, (New-Object System.Text.UTF8Encoding($true)))
+    $wd = [string]$env:USERPROFILE; if (-not $wd -or -not [System.IO.Directory]::Exists($wd)) { $wd = $dir }
+    $p = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $psF + '"')) `
+        -RedirectStandardOutput $outF -RedirectStandardError $errF -WorkingDirectory $wd -WindowStyle Hidden -PassThru
+    try { $null = $p.Handle } catch { }   # opens the handle now, or ExitCode is empty once the process has ended
+    $job = @{ result = $null; actions = @(); proc = $p; started = (Get-HcMonoSeconds); timeout = $t; out = $outF; err = $errF; ps = $psF; cmd = (Limit-HcText $cmd 200) }
+    $script:Hc.run_jobs.Add($job)
+    while ($script:Hc.run_jobs.Count -gt 20) { $script:Hc.run_jobs.RemoveAt(0) }
+    return @{ ok = $true; output = ''; job = $job }
+}
+
+function Read-HcRunFile {
+    param([string]$Path, [int]$Max)
+    try {
+        if (-not [System.IO.File]::Exists($Path)) { return '' }
+        $t = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
+        if ($t.Length -gt $Max) { $t = $t.Substring(0, $Max) + "`n[cut]" }
+        return $t
+    } catch { return '' }
+}
+
+function Stop-HcRunTree {
+    <# ends a timed-out remote "run": its child processes first (found by parent id), then the process itself #>
+    param([int]$ProcessId, [int]$Depth = 0)
+    if ($ProcessId -le 0 -or $Depth -gt 8) { return }
+    try {
+        foreach ($c in @(Get-CimInstance Win32_Process -Filter ('ParentProcessId={0}' -f $ProcessId) -ErrorAction Stop)) {
+            Stop-HcRunTree ([int]$c.ProcessId) ($Depth + 1)
+        }
+    } catch { }
+    try { $null = Get-CimInstance Win32_Process -Filter ('ProcessId={0}' -f $ProcessId) -ErrorAction Stop | Invoke-CimMethod -MethodName Terminate -ErrorAction Stop } catch { }
+}
+
+function Step-HcRunJobs {
+    <# finishes remote "run" jobs: exited or out of time (the whole process tree is stopped) -> post the answer #>
+    if (-not $script:Hc -or -not $script:Hc.run_jobs) { return }
+    foreach ($j in @($script:Hc.run_jobs.ToArray())) {
+        if ($j.result) { continue }
+        $p = $j.proc
+        $timedOut = $false
+        if (-not $p.HasExited) {
+            if (((Get-HcMonoSeconds) - [double]$j.started) -lt [double]$j.timeout) { continue }
+            $timedOut = $true
+            Stop-HcRunTree ([int]$p.Id)
+            try { [void]$p.WaitForExit(5000) } catch { }
+        }
+        $code = $null; try { $code = $p.ExitCode } catch { }
+        $half = [int]($script:HcRemoteRunOutMax / 2)
+        $o = Read-HcRunFile $j.out $half; $e = Read-HcRunFile $j.err $half
+        foreach ($f in @($j.out, $j.err, $j.ps)) { try { if ([System.IO.File]::Exists($f)) { [System.IO.File]::Delete($f) } } catch { } }
+        $head = $(if ($timedOut) { 'stopped after {0} s (timeout)' -f $j.timeout } else { 'exit code {0}' -f $code })
+        $text = $head + "`n--- output ---`n" + $o.TrimEnd() + $(if ($e.Trim()) { "`n--- errors ---`n" + $e.TrimEnd() } else { '' })
+        $ok = (-not $timedOut -and $code -eq 0)
+        $j.result = @{ ok = $ok; output = $text }
+        Write-HcLog ('Remote access: run finished ({0}): {1}' -f $head, $j.cmd)
+        foreach ($aid in @($j.actions)) {
+            $script:Hc.action_cache[$aid] = $j.result
+            while ($script:Hc.action_cache.Count -gt 50) { $script:Hc.action_cache.RemoveAt(0) }
+            $post = Send-HcActionResult -Cfg $script:Hc.cfg -Id $aid -Ok $ok -Output $text
+            Write-HcLog ("Action {0} 'run': ok={1}, result posted (HTTP {2})" -f $aid, $ok, $post.status)
+        }
+    }
+    while ($script:Hc.run_jobs.Count -gt 0 -and $script:Hc.run_jobs[0].result) { $script:Hc.run_jobs.RemoveAt(0) }
 }
 
 function Invoke-HcActions {
@@ -5984,6 +6329,7 @@ function Invoke-HcCloudWork {
     $cl = $script:Hc.cloud
     $until = (Get-HcMonoSeconds) + $BudgetS
     foreach ($j in @($cl.jobs.ToArray())) { if (-not $j.result) { [void](Invoke-HcSafely ('free up ' + $j.name) { Step-HcFreeJob -Cfg $Cfg -Job $j }) } }
+    [void](Invoke-HcSafely 'remote runs' { Step-HcRunJobs })            # 2.0.12
     if ($cl.renames.Count -gt 0) { [void](Invoke-HcSafely 'renames' { Step-HcRenames -Cfg $Cfg }) }
     [void](Invoke-HcSafely 'obsidian waits' { Step-HcWaits })
     [void](Invoke-HcSafely 'copies' { Step-HcCopies -Until $until })
@@ -6013,6 +6359,7 @@ function Test-HcCloudPending {
     if (Test-HcCloudBusy) { return $true }
     if (@($cl.jobs | Where-Object { -not $_.result }).Count -gt 0) { return $true }
     if ($cl.waits.Count -gt 0 -or (Get-HcDownloads).Count -gt 0) { return $true }
+    if ($script:Hc.run_jobs -and @($script:Hc.run_jobs | Where-Object { -not $_.result }).Count -gt 0) { return $true }   # 2.0.12
     return $false
 }
 
@@ -6080,6 +6427,9 @@ function Initialize-HcRuntime {
         ro_since = (New-HcSampleMap)                 # receive-only folder id -> since when it is settled and clean
         ro_reverted = (New-HcSampleMap)              # folder id -> changes undone from the tray ("server copy wins")
         ro_files = (New-HcSampleMap)                 # folder id -> @{ at; files } (local changes, for the tray review)
+        ro_seen = (New-HcSampleMap)                  # 2.0.12: folder id -> a review was due once (stays until it is clean)
+        remote_ok = $false                           # 2.0.12: the hub's latest reply allows remote access
+        run_jobs = (New-Object System.Collections.Generic.List[object])   # 2.0.12: remote "run" commands
         autostarts = ''                              # money-8: parked autostarts ('' = none parked), for the report
         cloud = (New-HcCloudState)                   # v2: keep lists, free-up jobs, cache, upload queue, the desktop app
         force_state = $false                         # v2: a bridge request changed Syncthing: refresh the state now
@@ -6309,6 +6659,17 @@ function Invoke-HcReportCycle {
     # v2 (H13): the keep lists, the upload queue and the cloud-drive state (extra fields the hub keeps)
     $v2 = Invoke-HcSafely 'cloud report' { Get-HcCloudReport $cfg }
     if ($v2 -is [System.Collections.IDictionary]) { foreach ($k in @('keep', 'queue', 'cloud')) { $report[$k] = $v2[$k] } }
+    # 2.0.12: the folders waiting for "Review changes on this PC" and their file names, so the hub's card (and the
+    # app's buttons) show what the review is about
+    $rvl = @()
+    foreach ($rv in @(Get-HcRoReview $script:Hc.snap)) {
+        $c = $null
+        if ($script:Hc.ro_files) { $c = $script:Hc.ro_files[[string]$rv.id] }
+        $fl = @()
+        if ($c) { foreach ($x in @($c.files)) { if ($x) { $fl += [ordered]@{ name = (Limit-HcText ([string]$x.name) 200); deleted = [bool]$x.deleted } } } }
+        $rvl += [ordered]@{ id = [string]$rv.id; label = [string]$rv.label; changes = [int64]$rv.changes; files = @($fl | Select-Object -First 15) }
+    }
+    $report['review'] = @($rvl)
     $out.report = $report
     $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes((ConvertTo-HcJson $report))
     if ($bytes.Length -gt $script:HcReportSoftMax -and $report.Contains('keep')) {
@@ -6335,6 +6696,10 @@ function Invoke-HcReportCycle {
             Write-HcLog ('Message {0}: {1} - {2}' -f $n.id, $n.title, $n.text)
         }
         $out.notified = $ids.ToArray()
+        if ($script:Hc.remote_ok -ne $reply.remote_access) {
+            Write-HcLog ('Remote access from the hub is now {0}' -f $(if ($reply.remote_access) { 'on' } else { 'off' }))
+        }
+        $script:Hc.remote_ok = [bool]$reply.remote_access
         if (@($reply.actions).Count -gt 0) { $out.actions = Invoke-HcActions -Actions $reply.actions }
         if ($reply.agent) {
             $out.update = Invoke-HcSelfUpdate -Cfg $cfg -Info $reply.agent -Mem $mem -Now (Get-HcNow)

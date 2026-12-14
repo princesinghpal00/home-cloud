@@ -64,12 +64,12 @@ DEFAULTS = {
     "enabled": None,               # None = on for the live hub, off for test instances unless hub.json says true
     "time": "02:47",
     "window_h": 3,                 # a daily check that could not start within this many hours waits for tomorrow
-    "max_minutes": 60,             # the Claude run is stopped (whole process tree) after this
+    "max_minutes": 90,             # the Claude run is stopped (whole process tree) after this
     "model": "opus",
     "effort": "high",
     "auto_apply": list(AUTO_CLASSES),
     "claude": "",                  # path of claude.exe ("" = the winget install / PATH; test instances: none)
-    "max_changes": 2,              # hub-code / syncthing-options changes Claude may implement per check
+    "max_changes": 3,              # hub-code / syncthing-options changes Claude may implement per check
     "proposals_per_run": 3,
     "owner_per_day": 6,            # "Check now" runs per rolling 24 h
     "syncthing_min_age_days": 7,
@@ -718,6 +718,214 @@ class Upgrades:
         inv["techniques"] = TECHNIQUES
         return inv
 
+    # -- how sync really ran (2026-12-13: the check also learns from Home Cloud's own logs, not only from GitHub) --
+    def sync_health(self, hours: int = 24) -> str:
+        """A short, secret-scrubbed digest of the last `hours` of hub.log and syncthing.log plus the open alarms:
+        repeated problems are grouped (numbers folded) with a count, newest example kept. Never raises."""
+        try:
+            from .agents import scrub_lines
+        except Exception:
+            return "(not available)"
+        cutoff = (_dt.datetime.now() - _dt.timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
+        out = []
+
+        def digest(path, pick, limit, max_bytes):
+            groups = {}
+            try:
+                lines = _state.tail_lines(path, 200000, max_bytes)
+            except Exception:
+                return ["- (log not readable)"]
+            for ln in lines:
+                if len(ln) < 20 or ln[:19] < cutoff or not pick(ln):
+                    continue
+                body = re.sub(r'file\.name=("[^"]*"|\S+)|path=("[^"]*"|\S+)|address=\S+', "", ln[20:])
+                key = re.sub(r"\d+", "#", body)[:160]
+                g = groups.setdefault(key, [0, ""])
+                g[0] += 1
+                g[1] = ln[:300]
+            top = sorted(groups.values(), key=lambda g: -g[0])[:limit]
+            return scrub_lines(f"- {n} x, last: {ex}" for n, ex in top) or ["- (nothing)"]
+
+        def section(title, fn):
+            out.append(f"\n### {title}")
+            try:
+                out.extend(scrub_lines(fn()) or ["- (nothing)"])
+            except Exception as e:
+                out.append(f"- (not available: {type(e).__name__})")
+
+        p = self.ctx.paths
+        web_err = re.compile(r"hub\.web: \S+ \S+ -> [45]\d\d ")
+        out.append(f"## A. Problems in the last {hours} h")
+        section("Hub log: warnings, errors and refused requests (grouped)",
+                lambda: digest(p.hub_log, lambda ln: " WARNING " in ln or " ERROR " in ln or " CRITICAL " in ln
+                               or bool(web_err.search(ln)), 40, 4_000_000))
+        section("Syncthing log on asus: warnings and errors (grouped)",
+                lambda: digest(p.syncthing_log, lambda ln: " WRN " in ln or " ERR " in ln, 30, 6_000_000))
+        section("Open alarms",
+                lambda: [f"- {a.get('level')} {a.get('key')}: {a.get('text')}" for a in (self.ctx.alarms.list() or [])])
+        out.append(f"\n## B. Normal activity and speed in the last {hours} h")
+        section("Hub web requests: busiest and slowest (route, count, average ms, max ms)",
+                lambda: self._web_stats(p.hub_log, cutoff))
+        section("Hub log: busiest normal messages (grouped)",
+                lambda: digest(p.hub_log, lambda ln: " INFO " in ln and "hub.web:" not in ln, 25, 4_000_000))
+        section("Syncthing on asus: what it did (grouped by kind and folder, with bytes)",
+                lambda: self._sync_activity(p.syncthing_log, cutoff))
+        out.append("\n## C. Resources right now")
+        section("Processes, disk and folder sizes", self._resources)
+        section("Syncthing folders on asus", self._folder_stats)
+        out.append("\n## D. The other computers")
+        section("Their latest reports and their own status check (diag: agent, Syncthing, folders, log)",
+                self._computers)
+        return "\n".join(out)[:60000]
+
+    def _web_stats(self, path, cutoff) -> list:
+        rx = re.compile(r"hub\.web: (\S+) (\S+) -> (\d{3}) \((\d+) ms\)")
+        st = {}
+        for ln in _state.tail_lines(path, 400000, 8_000_000):
+            if ln[:19] < cutoff:
+                continue
+            m = rx.search(ln)
+            if not m:
+                continue
+            route = re.sub(r"/[0-9a-f]{8,}|/\d+", "/<id>", m.group(2).split("?")[0])
+            k = f"{m.group(1)} {route} -> {m.group(3)}"
+            s = st.setdefault(k, [0, 0, 0])
+            ms = int(m.group(4))
+            s[0] += 1
+            s[1] += ms
+            s[2] = max(s[2], ms)
+        rows = lambda items: [f"- {k}: {n} x, avg {tot // max(n, 1)} ms, max {mx} ms" for k, (n, tot, mx) in items]
+        busy = sorted(st.items(), key=lambda kv: -kv[1][0])[:20]
+        slow = sorted(st.items(), key=lambda kv: -kv[1][2])[:10]
+        return ["busiest:"] + rows(busy) + ["slowest:"] + rows(slow)
+
+    def _sync_activity(self, path, cutoff) -> list:
+        rx = re.compile(r" INF ([A-Z][a-z]+(?: [a-z]+){0,3}) \(.*?folder\.id=(\S+)")
+        size_rx = re.compile(r"file\.size=(\d+)")
+        st = {}
+        for ln in _state.tail_lines(path, 400000, 8_000_000):
+            if ln[:19] < cutoff:
+                continue
+            m = rx.search(ln)
+            if not m:
+                continue
+            s = st.setdefault(f"{m.group(1)} [{m.group(2)}]", [0, 0])
+            s[0] += 1
+            sz = size_rx.search(ln)
+            s[1] += int(sz.group(1)) if sz else 0
+        return [f"- {k}: {n} x, {b / 1048576:.1f} MB" for k, (n, b) in sorted(st.items(), key=lambda kv: -kv[1][0])][:30]
+
+    def _resources(self) -> list:
+        out = []
+        t = os.times()
+        out.append(f"- hub process: cpu {t.user + t.system:.0f} s since start, memory {self._own_memory_mb()} MB, "
+                   f"threads {threading.active_count()}")
+        try:
+            s = self.ctx.st.status()
+            keep = {k: s.get(k) for k in ("alloc", "sys", "goroutines", "cpuPercent", "uptime", "numCPU") if k in s}
+            for k in ("alloc", "sys"):
+                if isinstance(keep.get(k), (int, float)):
+                    keep[k] = f"{keep[k] / 1048576:.0f} MB"
+            out.append(f"- syncthing on asus: {keep}")
+        except Exception as e:
+            out.append(f"- syncthing status: not available ({type(e).__name__})")
+        p = self.ctx.paths
+        home = Path(p.hub_log).parent.parent
+        for label, d in (("cloud drive", Path(r"C:\Users\princ\Cloud")), ("hub folder", home)):
+            try:
+                u = shutil.disk_usage(d)
+                out.append(f"- disk of {label}: {u.free / 1073741824:.1f} GB free of {u.total / 1073741824:.0f} GB")
+                break
+            except OSError:
+                continue
+        for sub in ("logs", "state", "stage", "tmp", "trash", "downloads", "releases", "retired", "doctor"):
+            d = home / sub
+            if d.is_dir():
+                n, b = 0, 0
+                for f in d.rglob("*"):
+                    try:
+                        if f.is_file():
+                            n += 1
+                            b += f.stat().st_size
+                    except OSError:
+                        pass
+                    if n > 200000:
+                        break
+                out.append(f"- hub {sub}\\: {n} files, {b / 1048576:.0f} MB")
+        return out
+
+    @staticmethod
+    def _own_memory_mb() -> str:
+        try:
+            class PMC(ctypes.Structure):
+                _fields_ = [("cb", ctypes.c_ulong), ("PageFaultCount", ctypes.c_ulong),
+                            ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                            ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
+            c = PMC()
+            c.cb = ctypes.sizeof(PMC)
+            k32 = ctypes.WinDLL("kernel32")
+            k32.GetCurrentProcess.restype = ctypes.c_void_p
+            ok = ctypes.WinDLL("psapi").GetProcessMemoryInfo(ctypes.c_void_p(k32.GetCurrentProcess()),
+                                                            ctypes.byref(c), c.cb)
+            return f"{c.WorkingSetSize / 1048576:.0f} (peak {c.PeakWorkingSetSize / 1048576:.0f})" if ok else "?"
+        except Exception:
+            return "?"
+
+    def _folder_stats(self) -> list:
+        out = []
+        for f in self.ctx.st.folders():
+            fid = f.get("id")
+            d = self.ctx.st.db_status(fid)
+            keep = {k: d.get(k) for k in ("state", "globalFiles", "globalBytes", "localFiles", "localBytes",
+                                          "needFiles", "needBytes", "pullErrors", "errors", "sequence") if k in d}
+            for k in ("globalBytes", "localBytes", "needBytes"):
+                if isinstance(keep.get(k), (int, float)):
+                    keep[k] = f"{keep[k] / 1073741824:.2f} GB"
+            out.append(f"- {fid} ({f.get('label')}): {keep}; rescan every {f.get('rescanIntervalS')} s, "
+                       f"watcher {f.get('fsWatcherEnabled')}")
+        return out
+
+    def _computers(self) -> list:
+        ag = getattr(self.ctx, "agents", None)
+        if ag is None:
+            return ["- (the agent registry is not running)"]
+        out = []
+        for v in ag.list():
+            dev = v.get("device_id", "")
+            keep = {k: v.get(k) for k in ("name", "state", "detail", "agent_version", "report_age_s", "stale",
+                                          "error_for_s", "last_offline", "caught_up_at", "folders", "errors",
+                                          "progress") if k in v}
+            out.append(f"- {json.dumps(keep, default=str)[:3000]}")
+            res = ag.last_result(dev, "diag")
+            if res:
+                out.append(f"  status check from {res.get('at')} (last 80 lines):")
+                out += ["    " + ln for ln in str(res.get("output") or "").splitlines()[-80:]]
+            else:
+                out.append("  no status check from this computer (it was off or did not answer)")
+        return out or ["- (no computers joined)"]
+
+    def fresh_diags(self, wait_s: float = 90) -> None:
+        """Ask every computer that reported in the last few minutes for a status check (the read-only diag action),
+        and wait up to wait_s for the answers so the nightly digest sees today's state. Never raises."""
+        ag = getattr(self.ctx, "agents", None)
+        if ag is None or self.ctx.test:
+            return
+        try:
+            asked = []
+            for v in ag.list():
+                age = v.get("report_age_s")
+                if isinstance(age, (int, float)) and age <= 300:
+                    asked.append((v["device_id"], ag.queue(v["device_id"], "diag"), self.clock()))
+            end = time.monotonic() + wait_s
+            while asked and time.monotonic() < end and not self.ctx.stopping.is_set():
+                asked = [a for a in asked if not ((ag.last_result(a[0], "diag") or {}).get("at") or 0) >= a[2]]
+                if asked:
+                    self.ctx.stopping.wait(3)
+        except Exception:
+            pass
+
     # -- claude --
     def claude_program(self) -> list | None:
         from .doctor import CLAUDE_WINGET
@@ -952,6 +1160,7 @@ class Upgrades:
             "date": date,
             "mode_block": mode_block,
             "inventory_json": json.dumps(inv, indent=1, ensure_ascii=False, default=str),
+            "sync_health": self.sync_health() if mode != "proposal" else "(not used for a proposal run)",
             "known_repos": "\n".join(f"- {n}" for n in known) or "- (none yet: this is the first check)",
             "known_count": str(len(seen)),
             "workspace": str(work) if work else "(none)",
@@ -1096,6 +1305,8 @@ class Upgrades:
                 (cwd / "_upgrade").mkdir(parents=True, exist_ok=True)
                 run["report_only"].append(f"Hub-code improvements are not possible right now: {note}")
             run["stamp"] = stamp
+            self.running["phase"] = "asking the computers for a status check"
+            self.fresh_diags()
             self.running["phase"] = "asking Claude"
             inv = self.inventory()
             prompt = self.render_prompt("daily", inv, work, cwd, run["date"], note=note)

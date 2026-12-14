@@ -494,7 +494,62 @@
   }
 
   // ------------------------------------------------------------------ Claude
-  var C = { session: LS.getItem('hc.claude.session') || null, after: 0, gen: 0, running: false, turns: {}, started: false };
+  var C = { session: LS.getItem('hc.claude.session') || null, after: 0, gen: 0, running: false, turns: {}, started: false,
+    app: undefined, sessApps: {} };
+
+  // Which app a chat is about (the owner, 2026-12-14: "make it so whenever a new claude chat is started i am told to
+  // select an app to make changes on"). A new chat asks first; the choice goes with every message of that chat as
+  // `app`, so Claude gets the app's folders and status. undefined = not chosen yet, '' = no app.
+  var CHAT_APPS = 'hc.chatApps';
+  function chatAppOf(sid) {
+    if (!sid) return C.app;
+    var m = loadJSON(CHAT_APPS, {});
+    if (Object.prototype.hasOwnProperty.call(m, sid)) return m[sid];
+    return Object.prototype.hasOwnProperty.call(C.sessApps, sid) ? C.sessApps[sid] || '' : undefined;
+  }
+  function keepChatApp(sid, app) { var m = loadJSON(CHAT_APPS, {}); m[sid] = app || ''; saveJSON(CHAT_APPS, m); }
+  var appNames = {};
+  function loadApps() {
+    return api('GET', '/api/apps').then(function (d) {
+      var list = ((d && d.apps) || []).filter(function (a) { return a && a.id && a.state !== 'retired'; })
+        .map(function (a) { return { id: a.id, name: a.name || a.id }; });
+      list.forEach(function (a) { appNames[a.id] = a.name; });
+      return list;
+    }, function () { return []; });
+  }
+  function chatAppLabel() {
+    var el = $('chatApp');
+    if (!el) {
+      el = h('span', { id: 'chatApp', class: 'chat-app' });
+      var tools = document.querySelector('#view-claude .chat-head-tools');
+      if (tools) tools.insertBefore(el, tools.firstChild);
+    }
+    var a = chatAppOf(C.session);
+    el.hidden = a === undefined;
+    el.textContent = a ? 'App: ' + (appNames[a] || a) : 'No app';
+    el.title = a ? 'This chat is about ' + (appNames[a] || a) + ': Claude gets its folders and status with each message' : 'This chat is not about one app';
+  }
+  function appPicker() {
+    var row = h('div', { class: 'chat-pick-row' });
+    var box = h('div', { class: 'chat-pick' }, h('div', { class: 'chat-pick-q', text: 'Which app do you want to make changes on?' }), row);
+    function choose(id, btn) {
+      C.app = id;
+      Array.prototype.forEach.call(row.children, function (b) { b.classList.toggle('on', b === btn); });
+      box.classList.remove('need');
+      chatAppLabel();
+      $('chatInput').focus();
+    }
+    loadApps().then(function (list) {
+      list.forEach(function (a) {
+        var b = h('button', { type: 'button', class: 'small', text: a.name, onclick: function () { choose(a.id, b); } });
+        row.appendChild(b);
+      });
+      var none = h('button', { type: 'button', class: 'small', text: 'No app (just a question)', onclick: function () { choose('', none); } });
+      row.appendChild(none);
+      chatAppLabel();
+    });
+    return box;
+  }
 
   function chatOpened() {
     if (!C.started) { C.started = true; startChat(); loadPastChats(); }
@@ -508,12 +563,42 @@
     pollChat(++C.gen);
   }
   function emptyChat() {
+    C.app = undefined;
     $('chatLog').appendChild(h('div', { class: 'chat-empty' }, h('span', { class: 'spark', text: '✳' }),
-      'Ask Claude anything. It can look at your server, your apps and your files, and it remembers this whole chat.'));
+      'Ask Claude anything. It can look at your server, your apps and your files, and it remembers this whole chat.',
+      appPicker()));
+    chatAppLabel();
+  }
+
+  // Messages while Claude is still answering (the owner, 2026-12-14: "queueing messages or sending messages whilst one
+  // is still being answered"): Send (Enter) queues the message, Claude answers it next; "Send now" stops the answer
+  // (and anything queued) and sends the message straight away. A queued message is marked until Claude starts on it.
+  var IDLE_HINT = 'Message Claude... (Enter sends, Shift+Enter for a new line)';
+  var BUSY_HINT = 'Claude is answering. Enter queues your message for after it; Send now cuts in.';
+  function nowButton() {
+    var b = $('nowBtn');
+    if (b) return b;
+    b = h('button', { type: 'button', id: 'nowBtn', class: 'small', text: 'Send now', hidden: true,
+      title: 'Stop the answer Claude is writing (and any queued messages) and send this message straight away' });
+    $('stopBtn').parentNode.insertBefore(b, $('stopBtn'));
+    b.addEventListener('click', sendNow);
+    return b;
   }
   function setRunning(on) {
     C.running = on;
     $('stopBtn').hidden = !on;
+    nowButton().hidden = !on;
+    $('sendBtn').textContent = on ? 'Queue' : 'Send';
+    $('sendBtn').title = on ? 'Claude answers this message as soon as the current answer is done' : '';
+    $('chatInput').placeholder = on ? BUSY_HINT : IDLE_HINT;
+  }
+  function markQueued(turn, on) {
+    var u = $('chatLog').querySelector('.msg-user[data-turn="' + turn + '"]');
+    if (!u) return;
+    u.classList.toggle('queued', on);
+    var tag = u.querySelector('.queued-tag');
+    if (on && !tag) u.appendChild(h('span', { class: 'queued-tag', text: 'Queued' }));
+    if (!on && tag) tag.remove();
   }
   function scrollChat(force) {
     var log = $('chatLog');
@@ -550,13 +635,15 @@
       case 'user':
         var pend = log.querySelector('.msg-user.pending');
         if (pend) pend.remove();
-        log.appendChild(h('div', { class: 'msg-user', text: ev.text || '' }));
+        log.appendChild(h('div', { class: 'msg-user', 'data-turn': ev.turn, text: ev.text || '' }));
         break;
       case 'turn_queued':
+        markQueued(ev.turn, true);
         b = turnBlock(ev.turn);
-        b.work.lastChild.textContent = 'Waiting for another answer to finish...';
+        b.work.lastChild.textContent = 'Queued: Claude answers this after the answer before it...';
         break;
       case 'turn_start':
+        markQueued(ev.turn, false);
         b = turnBlock(ev.turn);
         b.work.lastChild.textContent = 'Working...';
         break;
@@ -583,6 +670,7 @@
         b.el.appendChild(h('div', { class: 'chat-err', text: ev.text || 'Something went wrong.' }));
         break;
       case 'turn_end':
+        markQueued(ev.turn, false);
         b = turnBlock(ev.turn);
         if (b.work.parentNode) b.work.remove();
         if (ev.state === 'stopped') b.el.appendChild(h('div', { class: 'chat-note', text: 'Stopped.' }));
@@ -626,11 +714,13 @@
       clear(sel);
       sel.appendChild(h('option', { value: '', text: 'Past chats...' }));
       (d.sessions || []).forEach(function (s) {
+        C.sessApps[s.id] = s.app || '';
         var when = s.updated ? new Date(s.updated * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
         var o = h('option', { value: s.id, text: (s.title || 'Conversation') + (when ? '  -  ' + when : '') });
         if (s.id === C.session) o.selected = true;
         sel.appendChild(o);
       });
+      chatAppLabel();
     }).catch(function () { /* the list is a convenience */ });
   }
   function switchChat(sid) {
@@ -642,6 +732,7 @@
     setRunning(false);
     startChat();
     loadPastChats();
+    chatAppLabel();
   }
   $('pastChats').addEventListener('change', function (e) { if (e.target.value) switchChat(e.target.value); });
 
@@ -657,13 +748,36 @@
     sendText(text, 'Problem: ' + n.title, function (sid) { map[n.key] = sid; saveJSON('hc.needChats', map); });
   }
 
+  /** A new chat needs its app picked first (or "No app"): the picker is shown again and the message stays typed. */
+  function needsApp() {
+    if (C.session || C.app !== undefined) return false;
+    var pick = $('chatLog').querySelector('.chat-pick');
+    if (!pick) { clear($('chatLog')); emptyChat(); pick = $('chatLog').querySelector('.chat-pick'); }
+    pick.classList.remove('need');
+    void pick.offsetWidth;                            // restart the attention flash
+    pick.classList.add('need');
+    return true;
+  }
   function sendChat() {
     var input = $('chatInput');
     var text = input.value.trim();
-    if (!text) return;
+    if (!text || needsApp()) return;
     input.value = '';
     autoGrow();
     sendText(text, null, null, input);
+  }
+  /** "Send now": the answer being written (and anything queued) is stopped, then this message goes at once. */
+  function sendNow() {
+    var input = $('chatInput');
+    var text = input.value.trim();
+    if (!text) { input.focus(); return; }
+    if (!C.session) { sendChat(); return; }
+    input.value = '';
+    autoGrow();
+    $('nowBtn').disabled = true;
+    api('POST', '/api/assistant/stop', { session: C.session }).catch(function () { /* it ends anyway */ })
+      .then(function () { sendText(text, null, null, input); })
+      .then(function () { $('nowBtn').disabled = false; });
   }
   function sendText(text, title, onSession, input) {
     var log = $('chatLog');
@@ -671,13 +785,16 @@
     if (empty) empty.remove();
     log.appendChild(h('div', { class: 'msg-user pending', text: text }));
     scrollChat(true);
+    var app = chatAppOf(C.session);
     var body = { session: C.session, text: text, origin: 'owner' };
+    if (app) body.app = app;                          // every message, so Claude always has the app's status now
     if (!C.session) body.title = (title || text).slice(0, 60);
     $('sendBtn').disabled = true;
     api('POST', '/api/assistant/send', body).then(function (r) {
       if (!C.session || C.session !== r.session) {
         C.session = r.session;
         try { LS.setItem('hc.claude.session', r.session); } catch (e) { /* ignore */ }
+        keepChatApp(r.session, app);
         pollChat(++C.gen);
         loadPastChats();
       }
@@ -792,7 +909,58 @@
       var rt = (d.apps || [])[0];
       if (rt) showRt(rt);
     }, function (e) { $('rtStatus').textContent = e.message; });
+    loadRemote();
   }
+
+  // ------------------------------------------------------------------ Settings (remote access to the PCs)
+  function remoteMsg(text, cls) { var m = $('remoteMsg'); m.textContent = text || ''; m.className = 'msg' + (cls ? ' ' + cls : ''); }
+  function whenText(at) {
+    var d = new Date((Number(at) || 0) * 1000);
+    return isNaN(d.getTime()) ? '' : d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  }
+  function showRemote(d) {
+    $('remoteAll').checked = !!d.enabled;
+    var box = $('remotePcs');
+    clear(box);
+    (d.pcs || []).forEach(function (pc) {
+      var cb = h('input', { type: 'checkbox' });
+      cb.checked = !!pc.enabled;
+      cb.disabled = !d.enabled;
+      cb.addEventListener('change', function () { setRemote({ device: pc.device_id, enabled: cb.checked }); });
+      box.appendChild(h('label', { class: 'switch sub' + (d.enabled ? '' : ' off') }, cb, h('span', { text: pc.name || pc.computer || pc.device_id })));
+    });
+    var ul = $('remoteLog');
+    clear(ul);
+    var rows = d.log || [];
+    if (!rows.length) ul.appendChild(h('li', { class: 'when', text: 'Nothing yet.' }));
+    rows.forEach(function (r) {
+      var what, cls = '';
+      if (r.event === 'setting') what = (r.by || 'owner') + ' switched ' + (r.what || '');
+      else {
+        what = (r.by || '?') + ' → ' + (r.pc || r.device_id || '?') + ': ' + (r.summary || r.action || '');
+        if (r.event === 'queued') what += '  (sent)';
+        else if (r.event === 'refused') { what += '  — refused: ' + (r.why || ''); cls = 'bad'; }
+        else if (r.event === 'result') { what += r.ok ? '  — done' : '  — failed'; cls = r.ok ? 'good' : 'bad'; if (r.result) what += ': ' + r.result; }
+      }
+      ul.appendChild(h('li', {}, h('span', { class: 'when', text: whenText(r.at) + '  ' }), h('span', { class: cls, text: what })));
+    });
+  }
+  function loadRemote() {
+    api('GET', '/api/remote?limit=200').then(showRemote, function (e) { remoteMsg(e.message, 'err'); });
+  }
+  function setRemote(body) {
+    remoteMsg('Saving...');
+    api('POST', '/api/remote/settings', body).then(function (d) {
+      showRemote(d);
+      remoteMsg('Saved. Computers follow it within 15 s.', 'ok');
+    }, function (e) { remoteMsg(e.message, 'err'); loadRemote(); });
+  }
+  $('remoteAll').addEventListener('change', function () {
+    var on = $('remoteAll').checked;
+    if (!on || window.confirm('Allow Claude in this app to reach your computers again?')) setRemote({ enabled: on });
+    else $('remoteAll').checked = false;
+  });
+  $('remoteLogBox').addEventListener('toggle', function () { if ($('remoteLogBox').open) loadRemote(); });
   Array.prototype.forEach.call(document.querySelectorAll('[data-load]'), function (b) {
     b.addEventListener('click', function () {
       var env = b.dataset.load;

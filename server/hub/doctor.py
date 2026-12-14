@@ -1143,10 +1143,28 @@ class Doctor:
             if ag is None:
                 raise HttpError(503, "the agent registry is not running")
             action = str(body.get("action") or "")
+            by = "hubtool"
+            from .agents import REMOTE_ACTIONS
+            if action in REMOTE_ACTIONS or action == "review":
+                # 2026-12-14: remote access and review answers only for Claude in the app during a turn the owner
+                # started - never the automatic doctor or the nightly upgrade check (checked here, not only in hubtool)
+                hdr = req.get("headers") or {}
+                sid = str(hdr.get("x-homecloud-assistant") or "")
+                asst = getattr(ctx, "assistant", None)
+                running = getattr(asst, "is_running", None)
+                if hdr.get("x-homecloud-run") or self._current is not None and not sid:
+                    raise HttpError(403, "not allowed for the automatic doctor (the owner asks Claude in the app)")
+                if not sid or not callable(running) or not running(sid):
+                    raise HttpError(403, "only Claude in the Home Cloud app, during the owner's conversation, may do this")
+                by = "Claude in the app"
             try:
-                aid = ag.queue(body.get("device"), action, body.get("args"))
+                aid = ag.queue(body.get("device"), action, body.get("args"), by=by)
+            except PermissionError as e:
+                raise HttpError(403, str(e))
             except ValueError as e:
-                raise HttpError(400, str(e) if "bad folder" in str(e) else "action not allowed")
+                msg = str(e)
+                raise HttpError(400, msg if action in REMOTE_ACTIONS or action == "review" or "bad folder" in msg
+                                else "action not allowed")
             except KeyError:
                 raise HttpError(404, "unknown device")
             wait = min(float(self.cfg("tool_wait_s")), 60.0)
@@ -1160,7 +1178,25 @@ class Doctor:
                              "output": f"no answer from the computer within {int(wait)} s (it may be off or asleep; "
                                        "its agent checks in every 15 s)"}
             from .agents import scrub_output
-            return 200, {"ok": bool(res.get("ok")), "id": aid, "output": scrub_output(res.get("output") or "")}
+            out = res.get("output") or ""          # record_result already filtered it (fs-read: secret shapes only)
+            return 200, {"ok": bool(res.get("ok")), "id": aid,
+                         "output": out if action == "fs-read" else scrub_output(out)}
+
+        @tool("GET", "/api/tool/agent/result")
+        def t_agent_result(req):
+            """the result of an action queued earlier (a long "run"): {"ok","id","pending"|"output"}"""
+            ag = getattr(ctx, "agents", None)
+            if ag is None:
+                raise HttpError(503, "the agent registry is not running")
+            aid = str((req.get("query") or {}).get("id") or "")
+            a = ag.action(aid) if re.match(r"^a-[0-9a-f]{12}$", aid) else None
+            if a is None:
+                raise HttpError(404, "no such action (results are kept for an hour)")
+            res = ag.wait_result(aid, 20)
+            if res is None:
+                return 200, {"ok": False, "id": aid, "pending": True,
+                             "output": "still running on the computer (or it has not checked in yet)"}
+            return 200, {"ok": bool(res.get("ok")), "id": aid, "output": res.get("output") or ""}
 
         @tool("POST", "/api/tool/st")
         def t_st(req):

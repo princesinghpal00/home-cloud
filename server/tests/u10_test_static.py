@@ -52,13 +52,16 @@ class TestStatic(unittest.TestCase):
         self.assertTrue(data.endswith(b"\r\n"))
         text = data.decode("ascii")
         m = re.findall(r"(?m)^\$script:AgentVersion\s*=\s*'([0-9.]+)'", text)
-        self.assertEqual(m, ["2.0.11"])   # v2 (U13): the cloud-drive agent
+        self.assertEqual(m, ["2.0.12"])   # v2 (U13): the cloud-drive agent
 
     def test_agent_ps1_has_no_dangerous_constructs(self):
         text = c.rb(c.AGENT_PS1).decode("ascii")
         # the money-8 section (and its documented staging hook) is checked on its own below
         rest = text.replace(money8_section(text), "")
         rest = "\n".join(l for l in rest.splitlines() if "HOMECLOUD_TEST_STARTUP" not in l)
+        # 2.0.12: the remote "run" refusal patterns name what is refused (Stop-Process, taskkill, ...); they only match
+        # text, so those lines (and only those) are left out here
+        rest = "\n".join(l for l in rest.splitlines() if not l.lstrip().startswith("if ($Command -match '(?i)"))
         # 2.0.7: the folder guard's one P/Invoke (kernel32 CreateFileW, nothing else) is the only compiled code allowed
         guard_cs = re.search(r"\$script:HcGuardCs = @'\r?\n(.*?)\r?\n'@", text, re.S)
         self.assertIsNotNone(guard_cs)
@@ -74,8 +77,10 @@ class TestStatic(unittest.TestCase):
             self.assertNotIn(bad.lower(), code.lower(), "agent.ps1 contains %r" % bad)
         # the whitelist is exactly H3's plus the live 1.0.2 "send-rt-book" plus v2 H12's "keep" (keep / free up one
         # entry on this PC)
+        # 2.0.12 (2026-12-14): + the owner-approved remote access actions (review, fs-*, run)
         self.assertIn("$script:HcAllowedActions = @('ping', 'diag', 'rescan', 'restart-sync', 'pause-all', "
-                      "'resume-all', 'start-sync', 'send-rt-book', 'keep')", text)
+                      "'resume-all', 'start-sync', 'send-rt-book', 'keep', 'review', 'fs-list', 'fs-read', "
+                      "'fs-write', 'fs-delete', 'run')", text)
         # params exactly as H3 plus v2 H14.6's -InstallApp (join.ps1 installs the desktop app with it)
         self.assertRegex(text, r"param\(\s*\[string\]\$ClientHome = '',\s*\[switch\]\$Once,\s*\[switch\]\$NoTray,\s*"
                                r"\[switch\]\$NoSyncthingStart,\s*\[switch\]\$Library,\s*\[switch\]\$InstallApp\s*\)")

@@ -13,6 +13,35 @@ started you decides what happens with each finding; you never install anything y
 {{inventory_json}}
 ```
 
+## How Home Cloud really ran in the last 24 hours (gathered by the hub)
+
+Problems, normal activity and speed, resources, and a fresh status check from every computer that was on:
+
+{{sync_health}}
+
+## Step 0: assess Home Cloud as a whole, first (this is the most important step)
+
+Before searching GitHub, study the digest above together with the hub code in the workspace. Assess everything, not
+only what went wrong:
+
+1. **Problems**: repeated errors, requests refused again and again (for example a computer's reports refused with
+   403), timeouts, crashed threads, reconnect loops, files that keep failing to sync, alarms. Find the root cause.
+2. **Efficiency**: the busiest and slowest requests, polling that runs more often than needed, work repeated for
+   nothing, files read again and again, memory and CPU of the hub and Syncthing, folders and logs that keep growing
+   (stage, tmp, trash, logs), slow scans, sync that waits longer than it must. Ask: what would make the same work
+   cheaper or faster?
+3. **Holes**: read the hub code for bugs, missed error handling, race conditions, caches that can go stale, and
+   security weaknesses (input that is not checked, paths that could escape their folder, secrets that could reach a
+   log). A hole in a file you may not touch is reported, never worked around.
+4. **Improvements**: anything else that would make Home Cloud more reliable or smoother for the owner, judged from
+   how it is really used (the activity above).
+
+Fix what you can: small, safe hub-code or syncthing-options changes allowed below, each with a candidate
+`"implemented": true`. Prefer these over ideas from GitHub: they fix and improve what the owner really uses. Pick
+the ones with the biggest benefit for the least risk. Everything else (a protected file, a change on the other
+computers' agent, something needing a person) is a candidate with `"implemented": false` and `needs_owner` saying
+what to do. Start the `summary` with what you learned about how Home Cloud ran today.
+
 ## Step 1: check what is installed
 
 For each component in the inventory (Syncthing, Python 3.12, Tailscale, Claude Code, the WebView2 SDK) find the newest

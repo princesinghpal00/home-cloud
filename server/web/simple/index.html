@@ -90,6 +90,19 @@
           <span id="rtMsg" class="msg"></span>
         </div>
       </div>
+      <div class="card">
+        <h3>Remote access to my computers</h3>
+        <p class="muted">Lets Claude in this app look at files, change files (the old copy goes to the Recycle Bin), run
+          commands and answer &ldquo;Review changes&rdquo; on your PCs. Secrets, the trading apps and Syncthing's own
+          files are always refused by the PC itself.</p>
+        <label class="switch"><input type="checkbox" id="remoteAll"> <span>Allowed on all computers</span></label>
+        <div id="remotePcs"></div>
+        <p id="remoteMsg" class="msg"></p>
+        <details id="remoteLogBox">
+          <summary>What was done (newest first)</summary>
+          <ul id="remoteLog" class="rlog"></ul>
+        </details>
+      </div>
     </div>
   </section>
 
