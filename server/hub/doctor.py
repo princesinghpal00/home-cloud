@@ -1130,7 +1130,14 @@ class Doctor:
 
         @tool("GET", "/api/tool/status")
         def t_status(req):
-            return 200, dict(tool_status(ctx), ok=True)
+            out = dict(tool_status(ctx), ok=True)
+            us = getattr(ctx, "usage", None)         # Claude's plan usage (hub\usage.py): one line in the status
+            if us is not None:
+                try:
+                    out["usage"] = us.view()
+                except Exception:
+                    pass
+            return 200, out
 
         @tool("GET", "/api/tool/logs")
         def t_logs(req):

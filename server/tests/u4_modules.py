@@ -86,9 +86,10 @@ class ModuleLoading(unittest.TestCase):
 
     def test_order_and_errors(self):
         # v2 integration (2026-12-10): the 10 v1 modules + simpleui, clouddrive, assistant, upgrades.
+        # 2026-12-15: + usage (Claude's plan usage), before the two modules that feed it.
         self.assertEqual(ALL_MODULES, ("hub.agents", "hub.chat", "hub.doctor", "hub.compress", "hub.deploy",
                                        "hub.backport", "hub.massdelete", "hub.views", "hub.files", "hub.pairing",
-                                       "hub.simpleui", "hub.clouddrive", "hub.assistant", "hub.upgrades"))
+                                       "hub.simpleui", "hub.clouddrive", "hub.usage", "hub.assistant", "hub.upgrades"))
         with TestHub(self.home, PORT, st=FakeST(), modules=ALL_MODULES) as th:
             mods = th.ctx.modules
             self.assertEqual(list(mods), list(MODULE_ORDER))

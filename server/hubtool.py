@@ -35,6 +35,7 @@ apps. Output is plain text. Exit code 0 = done, 1 = failed / not allowed.
   python hubtool.py upgrades
   python hubtool.py upgrades report [YYYY-MM-DD]
   python hubtool.py upgrades do|no ready|<idea id>
+  python hubtool.py usage [--fresh] [--json]
 
 v2 (integration 2026-12-10): the cloud drive commands (hub\\clouddrive.py routes /api/cloud/...) and pausing a PC's
 uploads (/api/simple/pause, the same as the Pause button in the app). The commands that change something on a PC or
@@ -44,6 +45,9 @@ look (cloud list, pcs, vaults, deleted).
 Review 2026-12-10: the nightly upgrade check asks no chat questions any more. `upgrades` shows the last check, a tested
 update that waits for the owner's OK and the open ideas from other projects; `upgrades do|no` (owner's Claude in the
 app only) answers them through /api/upgrades/answer.
+2026-12-15: `usage` prints Claude's plan usage as the hub itself reads it (hub\\usage.py, GET /api/usage): the 5-hour
+and the weekly windows as percent used with their reset times. `--fresh` asks the hub for a new reading first (at most
+one tiny call a minute), `--json` prints the stored reading. Read-only; `status` shows the same in one line.
 """
 from __future__ import annotations
 
@@ -394,7 +398,89 @@ def render_status(s: dict) -> str:
         if doc.get("queued"):
             line += f"; {len(doc['queued'])} waiting"
         L.append(line)
+    if isinstance(s.get("usage"), dict):
+        L.append(usage_short(s["usage"]))
     return "\n".join(L)
+
+
+# ---- Claude's plan usage (hub\usage.py keeps the reading; 2026-12-15) ----------------------------------------------
+
+USAGE_WARN_PCT = 80
+USAGE_MAIN = ("five_hour", "seven_day")
+
+
+def usage_when(ts, now=None) -> str:
+    """A reset time: "13:20" today, "Wed 20:00" on another day."""
+    try:
+        lt = time.localtime(float(ts))
+    except (TypeError, ValueError, OSError, OverflowError):
+        return "?"
+    today = time.localtime(time.time() if now is None else float(now))[:3]
+    return time.strftime("%H:%M" if lt[:3] == today else "%a %H:%M", lt)
+
+
+def usage_windows(u: dict) -> list:
+    """[(key, window)] in the hub's order."""
+    wins = u.get("windows") if isinstance(u.get("windows"), dict) else {}
+    first = [k for k in (u.get("order") or []) if k in wins]
+    return [(k, wins[k]) for k in first + sorted(k for k in wins if k not in first) if isinstance(wins[k], dict)]
+
+
+def usage_pct(w: dict):
+    p = w.get("pct")
+    return float(p) if isinstance(p, (int, float)) and not isinstance(p, bool) else None
+
+
+def usage_window(key: str, w: dict, now=None, sep: str = " ") -> str:
+    """"5-hour 23% used, resets 13:20" (sep ": " for the extra lines)."""
+    name = str(w.get("label") or key)
+    p = usage_pct(w)
+    reset = w.get("resets_at")
+    if p is None:
+        if w.get("expired") and reset:
+            return f"{name}{sep}no reading since it reset at {usage_when(reset, now)}"
+        return f"{name}{sep}no percentage yet" + (f", resets {usage_when(reset, now)}" if reset else "")
+    return f"{name}{sep}{p:.0f}% used" + (f", resets {usage_when(reset, now)}" if reset else "")
+
+
+def render_usage(u: dict) -> str:
+    now = u.get("now") or time.time()
+    wins = usage_windows(u)
+    probe = u.get("probe") if isinstance(u.get("probe"), dict) else {}
+    L = []
+    if not wins or u.get("read_at") is None:
+        L.append("Claude usage: no reading yet (the hub reads it by itself; ask for one now with: "
+                 "python hubtool.py usage --fresh)")
+        L.extend("  " + usage_window(k, w, now, ": ") for k, w in wins)
+    else:
+        main = [(k, w) for k, w in wins if k in USAGE_MAIN] or wins[:1]
+        L.append(f"Claude usage (read {ago(u.get('read_at'), now)} by {u.get('source') or '?'}): "
+                 + "; ".join(usage_window(k, w, now) for k, w in main))
+        shown = {k for k, _w in main}
+        L.extend("  " + usage_window(k, w, now, ": ") for k, w in wins if k not in shown)
+    for k, w in wins:
+        name, p = str(w.get("label") or k), usage_pct(w)
+        reset = f" (resets {usage_when(w['resets_at'], now)})" if w.get("resets_at") else ""
+        if w.get("status") == "rejected" and not w.get("expired"):
+            L.append(f"LIMIT REACHED: the {name} limit is used up{reset}.")
+        elif p is not None and p >= USAGE_WARN_PCT:
+            L.append(f"WARNING: the {name} window is at {p:.0f}% of its limit{reset}.")
+    if probe.get("ok") is False and float(probe.get("at") or 0) >= float(u.get("read_at") or 0):
+        L.append(f"The last check failed ({ago(probe.get('at'), now)}): {probe.get('error') or 'no reason given'}")
+    if u.get("read_at") is not None and u.get("stale"):
+        L.append(f"NOTE: this reading is more than an hour old (read {ago(u.get('read_at'), now)}); "
+                 "get a new one with: python hubtool.py usage --fresh")
+    return "\n".join(L)
+
+
+def usage_short(u: dict) -> str:
+    """The one line in `status`."""
+    now = u.get("now") or time.time()
+    parts = [f"{w.get('label') or k} {usage_pct(w):.0f}%" for k, w in usage_windows(u) if usage_pct(w) is not None]
+    if not parts or u.get("read_at") is None:
+        return "Claude usage: no reading yet (python hubtool.py usage --fresh)"
+    return (f"Claude usage: {', '.join(parts)} used (read {ago(u.get('read_at'), now)}"
+            + ("; older than an hour" if u.get("stale") else "") + "; details: python hubtool.py usage)")
 
 
 # ---- commands -----------------------------------------------------------------------------------------------------
@@ -1027,9 +1113,22 @@ def cmd_upgrades(args):
     raise ToolError("not allowed")
 
 
+def cmd_usage(args):
+    if len(set(args)) != len(args) or set(args) - {"--fresh", "--json"}:
+        raise ToolError("usage: usage [--fresh] [--json]")
+    fresh = "--fresh" in args
+    st, body = call("GET", "/api/usage" + ("?fresh=1" if fresh else ""), timeout=150 if fresh else 30)
+    u = need_ok(st, body, "usage")
+    if not isinstance(u, dict):
+        raise ToolError("usage: the hub gave no reading")
+    if "--json" in args:
+        return json.dumps({k: v for k, v in u.items() if k != "ok"}, ensure_ascii=False, indent=1)
+    return render_usage(u)
+
+
 COMMANDS = {"ping": cmd_ping, "status": cmd_status, "devices": cmd_devices, "logs": cmd_logs, "agent": cmd_agent,
             "st": cmd_st, "app": cmd_app, "say": cmd_say, "ask": cmd_ask, "resolve": cmd_resolve,
-            "cloud": cmd_cloud, "pc": cmd_pc, "upgrades": cmd_upgrades}
+            "cloud": cmd_cloud, "pc": cmd_pc, "upgrades": cmd_upgrades, "usage": cmd_usage}
 
 
 def main(argv=None) -> int:

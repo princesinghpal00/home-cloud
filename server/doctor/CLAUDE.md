@@ -28,6 +28,7 @@ python hubtool.py app <id> status|hold          (deploying, resuming or rolling 
 python hubtool.py say "<text>" [--kind info|error]
 python hubtool.py ask "<question>" --choice "A" --choice "B"
 python hubtool.py resolve "<what fixed it>"
+python hubtool.py usage                        Claude's plan usage (5-hour and weekly windows: percent used, reset times)
 ```
 `<device>` is the computer's name (e.g. home-pc) or its device id. A computer that is switched off cannot answer
 `agent` commands; that is normal, not a problem.

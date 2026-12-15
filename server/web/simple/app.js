@@ -578,8 +578,57 @@
     return box;
   }
 
+  // Claude's plan usage, one small line under the chat's head (the owner, 2026-12-15). The hub reads the amounts by
+  // itself (hub/usage.py); this shows its latest reading: the 5-hour and the weekly window (every window in the tooltip).
+  function usageWhen(ts) {
+    var d = new Date(ts * 1000);
+    var t = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    return d.toDateString() === new Date().toDateString() ? t : d.toLocaleDateString([], { weekday: 'short' }) + ' ' + t;
+  }
+  function usageAge(s) {
+    if (s < 90) return 'just now';
+    if (s < 5400) return Math.round(s / 60) + ' min ago';
+    return Math.round(s / 3600) + ' h ago';
+  }
+  var usageSig = '';
+  function renderUsage(u) {
+    var el = $('claudeUsage');
+    if (!el) return;                          // an older page that has not taken the new HTML yet
+    var wins = (u && u.windows) || {};
+    var shown = [], tips = [];
+    ((u && u.order) || []).forEach(function (k) {
+      var w = wins[k];
+      if (!w) return;
+      var has = typeof w.pct === 'number';
+      var text = (w.label || k) + ' ' + (has ? Math.round(w.pct) + '% used' : 'no reading') +
+        (w.resets_at ? (w.expired ? ' (reset ' : ' (resets ') + usageWhen(w.resets_at) + ')' : '');
+      tips.push(text);
+      if (has && (k === 'five_hour' || k === 'seven_day')) shown.push({ text: text, cls: w.pct >= 95 ? 'over' : w.pct >= 80 ? 'warn' : '' });
+    });
+    if (!shown.length || u.age_s == null) { el.hidden = true; usageSig = ''; return; }
+    var age = 'read ' + usageAge(u.age_s) + (u.stale ? ' (old)' : '');
+    var sig = JSON.stringify([shown, age, tips]);
+    if (sig === usageSig) return;
+    usageSig = sig;
+    clear(el);
+    el.appendChild(document.createTextNode('Claude usage: '));
+    shown.forEach(function (s) { el.appendChild(h('span', { class: s.cls, text: s.text })); el.appendChild(document.createTextNode(' · ')); });
+    el.appendChild(document.createTextNode(age));
+    el.title = tips.join('\n');
+    el.hidden = false;
+  }
+  var usageBusy = false;
+  function refreshUsage() {
+    if (usageBusy) return;
+    usageBusy = true;
+    api('GET', '/api/usage').then(renderUsage).catch(function () { /* the line is a convenience */ })
+      .then(function () { usageBusy = false; });
+  }
+  setInterval(function () { if (S.active === 'claude' && !S.hidden) refreshUsage(); }, 60000);
+
   function chatOpened() {
     if (!C.started) { C.started = true; startChat(); loadPastChats(); }
+    refreshUsage();
     setTimeout(function () { $('chatInput').focus(); }, 0);
   }
   function startChat() {
@@ -703,6 +752,7 @@
         if (ev.state === 'stopped') b.el.appendChild(h('div', { class: 'chat-note', text: 'Stopped.' }));
         else if (ev.state === 'timeout') b.el.appendChild(h('div', { class: 'chat-note', text: 'Stopped after 30 minutes.' }));
         else if (ev.state === 'interrupted') b.el.appendChild(h('div', { class: 'chat-note', text: 'Interrupted (the server restarted).' }));
+        refreshUsage();                     // the answer just used some of the plan
         break;
     }
   }

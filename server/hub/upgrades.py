@@ -53,6 +53,7 @@ from pathlib import Path
 
 from . import __version__
 from . import state as _state
+from . import usage as _usage
 from .selfupdate import (CAPABILITY_TOKENS, NEVER_AUTOMATIC, OPTION_WHITELIST, SelfUpdate, SelfUpdateError,
                          sha256_file)
 from .web import HttpError, json_body
@@ -1119,6 +1120,9 @@ class Upgrades:
             res["denials"] = [_clip(json.dumps(d, default=str), 200) for d in (ev.get("permission_denials") or [])][:20]
             line.update(result=_clip(res["result"], 2000), is_error=res["is_error"], cost_usd=res["cost_usd"],
                         turns=res["turns"])
+        elif t == "rate_limit_event":
+            _usage.note(ev.get("rate_limit_info"), "upgrades")     # the hub's usage reading; never raises
+            return
         else:
             return
         try:

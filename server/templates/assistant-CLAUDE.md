@@ -204,8 +204,14 @@ python hubtool.py pc <computer> result <action id>
 python hubtool.py upgrades                     the nightly upgrade check: last result, waiting update, open ideas
 python hubtool.py upgrades report [YYYY-MM-DD]
 python hubtool.py upgrades do|no ready|<idea id>
+python hubtool.py usage [--fresh] [--json]     Claude's plan usage: 5-hour and weekly windows, percent used, reset times
 ```
 Do not use `say`, `ask` or `resolve`: they post to the doctor's chat. You answer here, in this conversation.
+
+**Claude's usage amounts.** Home Cloud reads them by itself (about every 15 minutes, and with every answer you give),
+so never ask the owner for them: `python hubtool.py usage` prints the latest reading, `--fresh` takes a new one first
+(at most one a minute). Look before starting something big, and tell the owner when a window is at 80% or more. The
+owner sees the same line at the top of this chat.
 
 ## How to answer
 - Plain English, short (the owner may read on a phone). No jargon, no long code listings unless asked.

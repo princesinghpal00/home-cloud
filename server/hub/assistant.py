@@ -44,6 +44,7 @@ from pathlib import Path
 
 from . import log as _hublog
 from . import state as _state
+from . import usage as _usage
 from .web import HttpError, json_body
 
 CLAUDE_WINGET = (r"C:\Users\princ\AppData\Local\Microsoft\WinGet\Packages"
@@ -336,6 +337,7 @@ class StreamParser:
                 out.append({"type": "status", "text": "Claude's service is busy; trying again"})
         elif kind == "rate_limit_event":
             info = ev.get("rate_limit_info") if isinstance(ev.get("rate_limit_info"), dict) else {}
+            _usage.note(info, "assistant")               # the hub's own usage reading (hub\usage.py); never raises
             st = str(info.get("status") or "")
             if st and st != "allowed" and st not in self._limits_told:
                 self._limits_told.add(st)
