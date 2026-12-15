@@ -217,12 +217,13 @@ class RemoteRoutes(unittest.TestCase):
         t.start()
         return t
 
-    def test_tool_only_for_a_running_assistant(self):
+    def test_tool_for_owner_claudes_not_unattended_runs(self):
+        # 2026-12-15: any Claude on asus may (owner: "seamless"); the doctor and the upgrade check may not
         body = {"device": "home-pc", "action": "fs-list", "args": {"path": "C:\\Users"}, "wait_s": 0}
-        st, b = self.th.post("/api/tool/agent", body)                               # no session header
-        self.assertEqual(st, 403)
-        st, b = self.th.post("/api/tool/agent", body, headers={"X-HomeCloud-Assistant": "s-notrunning"})
-        self.assertEqual(st, 403)
+        st, b = self.th.post("/api/tool/agent", body)                               # no session header: allowed
+        self.assertEqual(st, 200)
+        st, b = self.th.post("/api/tool/agent", body, headers={"X-HomeCloud-Upgrade": "1"})
+        self.assertEqual(st, 403)                                                   # the upgrade check, never
         self.asst.running.add("s-1")
         st, b = self.th.post("/api/tool/agent", body, headers={"X-HomeCloud-Assistant": "s-1",
                                                                 "X-HomeCloud-Run": "r-20261214-120000-abcd"})

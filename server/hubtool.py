@@ -107,6 +107,8 @@ def call(method: str, path: str, body=None, timeout: float = 30.0):
     sid = os.environ.get("HOMECLOUD_ASSISTANT_SESSION", "").strip()
     if re.match(r"^[A-Za-z0-9-]{8,80}$", sid):
         headers["X-HomeCloud-Assistant"] = sid      # the hub checks that this conversation's turn is running
+    if os.environ.get("HOMECLOUD_UPGRADE", "").strip():
+        headers["X-HomeCloud-Upgrade"] = "1"        # the hub refuses remote actions to the upgrade check
     data = None
     if method == "POST":
         data = json.dumps(body if body is not None else {}, ensure_ascii=False).encode("utf-8")
@@ -636,10 +638,12 @@ def cmd_resolve(args):
 def owner_assistant_only(what: str) -> None:
     """Changes on a PC or in the cloud happen only when the owner asked Claude in the Home Cloud app (hub\\assistant.py
     sets HOMECLOUD_ASSISTANT_SESSION for its turns); never from the automatic doctor (HOMECLOUD_RUN_ID)."""
+    # 2026-12-15 (owner: "seamless"): any Claude the owner talks to (in the app or a remote session on asus) may do
+    # this; only the unattended runs may not
     if os.environ.get("HOMECLOUD_RUN_ID", "").strip():
         raise ToolError(f"{what}: not allowed for the automatic doctor (the owner asks for this in the Home Cloud app)")
-    if not os.environ.get("HOMECLOUD_ASSISTANT_SESSION", "").strip():
-        raise ToolError(f"{what}: only Claude in the Home Cloud app may do this (the owner asks for it there)")
+    if os.environ.get("HOMECLOUD_UPGRADE", "").strip():
+        raise ToolError(f"{what}: not allowed for the upgrade check")
 
 
 def _folder_arg(v: str) -> str:
@@ -871,7 +875,7 @@ def _remote_call(dev: str, shown: str, action: str, args: dict, wait_s: float = 
 
 
 def cmd_pc_remote(args) -> str:
-    """2026-12-14: remote access to a PC (only Claude in the app, during the owner's conversation; the hub checks)."""
+    """2026-12-14: remote access to a PC (any Claude the owner talks to; never the doctor or upgrade check)."""
     sub = args[1]
     owner_assistant_only(f"pc {sub}")
     pos, o = split_opts(args[2:], {"bytes": False, "from": False, "timeout": False})

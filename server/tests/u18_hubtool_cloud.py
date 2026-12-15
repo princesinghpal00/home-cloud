@@ -89,13 +89,17 @@ class FakeViews:
 
 class Offline(unittest.TestCase):
     def test_changes_only_for_the_owners_claude(self):
+        # 2026-12-15: any Claude the owner talks to may (no session needed); unattended runs may not
         for args in (["cloud", "keep", "laptop", "files", "Docs"], ["cloud", "free", "laptop", "files", "Docs"],
                      ["cloud", "restore", "files", "Docs/a.txt"], ["pc", "laptop", "pause"],
                      ["pc", "laptop", "resume"]):
             with self.subTest(args=args):
                 rc, out = run_tool(args, port=PORT_NOBODY)
                 self.assertEqual(rc, 1)
-                self.assertIn("only Claude in the Home Cloud app may do this", out)
+                self.assertIn("not answering", out)                 # got past the check, to the (absent) hub
+                rc, out = run_tool(args, port=PORT_NOBODY, extra_env={"HOMECLOUD_UPGRADE": "1"})
+                self.assertEqual(rc, 1)
+                self.assertIn("not allowed for the upgrade check", out)
                 rc, out = run_tool(args, port=PORT_NOBODY, extra_env=DOCTOR)
                 self.assertEqual(rc, 1)
                 self.assertIn("not allowed for the automatic doctor", out)
@@ -239,7 +243,7 @@ class Online(unittest.TestCase):
         before = len(self.requests(LAPTOP))
         rc, out = run_tool(["cloud", "keep", "laptop", "files", "Notes"], extra_env=DOCTOR)
         self.assertEqual(rc, 1)
-        rc, out = run_tool(["cloud", "keep", "laptop", "files", "Notes"])
+        rc, out = run_tool(["cloud", "keep", "laptop", "files", "Notes"], extra_env={"HOMECLOUD_UPGRADE": "1"})
         self.assertEqual(rc, 1)
         self.assertEqual(len(self.requests(LAPTOP)), before)                   # nothing was asked
         rc, out = run_tool(["cloud", "keep", "laptop", "files", "Notes"], extra_env=SESSION)
@@ -293,7 +297,7 @@ class Online(unittest.TestCase):
 
     def test_pause_and_resume(self):
         n = len(self.st.patches)
-        for env in ({}, DOCTOR):
+        for env in ({"HOMECLOUD_UPGRADE": "1"}, DOCTOR):
             rc, out = run_tool(["pc", "laptop", "pause"], extra_env=env)
             self.assertEqual(rc, 1)
         self.assertEqual(len(self.st.patches), n)                             # nothing changed

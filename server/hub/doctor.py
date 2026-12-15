@@ -1146,17 +1146,15 @@ class Doctor:
             by = "hubtool"
             from .agents import REMOTE_ACTIONS
             if action in REMOTE_ACTIONS or action == "review":
-                # 2026-12-14: remote access and review answers only for Claude in the app during a turn the owner
-                # started - never the automatic doctor or the nightly upgrade check (checked here, not only in hubtool)
+                # 2026-12-15 (owner: "seamless"): any Claude on asus the owner talks to may do this - Claude in the app
+                # or the owner's remote Claude session. Only the unattended runs (automatic doctor, upgrade check) may not.
                 hdr = req.get("headers") or {}
                 sid = str(hdr.get("x-homecloud-assistant") or "")
+                if hdr.get("x-homecloud-run") or hdr.get("x-homecloud-upgrade"):
+                    raise HttpError(403, "not allowed for the automatic doctor or the upgrade check")
                 asst = getattr(ctx, "assistant", None)
                 running = getattr(asst, "is_running", None)
-                if hdr.get("x-homecloud-run") or self._current is not None and not sid:
-                    raise HttpError(403, "not allowed for the automatic doctor (the owner asks Claude in the app)")
-                if not sid or not callable(running) or not running(sid):
-                    raise HttpError(403, "only Claude in the Home Cloud app, during the owner's conversation, may do this")
-                by = "Claude in the app"
+                by = "Claude in the app" if sid and callable(running) and running(sid) else "Claude on asus"
             try:
                 aid = ag.queue(body.get("device"), action, body.get("args"), by=by)
             except PermissionError as e:
