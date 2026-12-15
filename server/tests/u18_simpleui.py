@@ -306,6 +306,41 @@ class HomeTest(Base):
             self.st.dev_paused[DEV1] = False
             self.views.ov["devices"][1]["progress"] = {"upload_bytes": 1234, "upload_items": 3}
 
+    def test_sync_icon(self):
+        s = self.get("/api/simple/home")[1]["sync"]
+        self.assertEqual((s["state"], s["text"]), ("syncing", "Syncing"))       # DEV1 has 3 files to upload
+        self.assertIn({"name": self.views.ov["devices"][1].get("name") or "DESKTOP-NS1CCUH", "state": "syncing",
+                       "text": "3 files to upload"}, s["pcs"])
+        self.views.ov["devices"][1]["progress"] = {"upload_bytes": 0}
+        try:
+            self.assertEqual(self.get("/api/simple/home")[1]["sync"]["state"], "synced")
+            self.st.dev_paused[DEV1] = True
+            self.assertEqual(self.get("/api/simple/home")[1]["sync"]["state"], "paused")
+        finally:
+            self.st.dev_paused[DEV1] = False
+            self.views.ov["devices"][1]["progress"] = {"upload_bytes": 1234, "upload_items": 3}
+        self.views.fail = True
+        try:
+            self.assertEqual(self.get("/api/simple/home")[1]["sync"], {"state": "synced", "text": "All synced",
+                                                                       "server_error": False, "pcs": []})
+        finally:
+            self.views.fail = False
+
+    def test_sync_summary_rules(self):
+        from hub import simpleui as SU
+        on = {"online": True, "state": "idle", "progress": {}}
+        self.assertEqual(SU.sync_line(dict(on, name="a"), False), {"name": "a", "state": "synced", "text": "up to date"})
+        self.assertEqual(SU.sync_line(dict(on, name="a", online=False, progress={"upload_items": 9}), False)["state"],
+                         "off")                                                  # an off PC is not "syncing"
+        self.assertEqual(SU.sync_line(dict(on, name="a", progress={"download_items": 1}), False)["text"],
+                         "1 file to download")
+        self.assertEqual(SU.sync_line(dict(on, name="a", state="error", detail="pull errors"), False)["state"], "error")
+        lines = [{"state": "synced"}, {"state": "paused"}, {"state": "syncing"}, {"state": "off"}]
+        self.assertEqual(SU.sync_summary(lines)["state"], "syncing")
+        self.assertEqual(SU.sync_summary(lines + [{"state": "error"}])["state"], "error")
+        self.assertEqual(SU.sync_summary([{"state": "off"}])["state"], "synced")
+        self.assertEqual(SU.sync_summary([], server_error=True)["state"], "error")
+
     def test_a_broken_part_never_breaks_the_page(self):
         self.views.fail = True
         st, d = self.get("/api/simple/home")

@@ -6,7 +6,8 @@ Routes (all work through the gateway, so every PC on the tailnet can use them):
   GET  /app/                    the app's page (web/simple/index.html; the desktop app opens this)
   GET  /api/simple/version      {"version"}: changes when a file under web/simple changes (the page swaps CSS at once
                                 and new page code only while the window is hidden - never a visible reload)
-  GET  /api/simple/home         {"apps", "needs", "uploads", "server"}
+  GET  /api/simple/home         {"apps", "needs", "uploads", "sync", "server"} (sync: the top bar's sync icon,
+                                {"state": synced|syncing|paused|error, "text", "pcs": [{"name","state","text"}]})
   POST /api/simple/pause        {"device": <Syncthing device id>, "paused": true|false}: pauses / resumes everything
                                 between that PC and the server (the server keeps what it already has)
   GET  /api/simple/settings     the trading apps' settings that the owner may change (tokens are never sent back,
@@ -40,6 +41,46 @@ APPS = (
 RT_PORT = 8770
 DEVICE_RE = re.compile(r"^[A-Z0-9]{7}(-[A-Z0-9]{7}){7}$")
 ACCOUNT_RE = re.compile(r"^[A-Za-z0-9._-]{0,64}$")
+
+
+def _plural(n: int, one: str, many: str) -> str:
+    return f"{n:,} {one if n == 1 else many}"
+
+
+def sync_line(d: dict, paused: bool) -> dict:
+    """One PC's line for the sync indicator (the owner, 2026-12-14): {"name", "state", "text"}; state is
+    synced | syncing | paused | error | off (a PC that is off is normal, not an error)."""
+    name = str(d.get("name") or d.get("computer") or "a PC")
+    p = d.get("progress") or {}
+    up, down = int(p.get("upload_items") or 0), int(p.get("download_items") or 0)
+    if not d.get("online"):
+        return {"name": name, "state": "off", "text": "off or not connected"}
+    if paused:
+        return {"name": name, "state": "paused", "text": "paused"}
+    if d.get("state") == "error":
+        return {"name": name, "state": "error", "text": str(d.get("detail") or "has a sync error")[:200]}
+    if up or down or d.get("state") == "syncing":
+        parts = []
+        if up:
+            parts.append(_plural(up, "file", "files") + " to upload")
+        if down:
+            parts.append(_plural(down, "file", "files") + " to download")
+        return {"name": name, "state": "syncing", "text": ", ".join(parts) or "checking for changes"}
+    return {"name": name, "state": "synced", "text": "up to date"}
+
+
+def sync_summary(pcs: list, server_error: bool = False) -> dict:
+    """The app's sync icon: {"state", "text", "pcs"}; error > syncing > paused > synced."""
+    states = {p["state"] for p in pcs}
+    if server_error or "error" in states:
+        state, text = "error", "Sync problem"
+    elif "syncing" in states:
+        state, text = "syncing", "Syncing"
+    elif "paused" in states:
+        state, text = "paused", "Sync paused"
+    else:
+        state, text = "synced", "All synced"
+    return {"state": state, "text": text, "server_error": bool(server_error), "pcs": pcs}
 
 
 class SimpleUI:
@@ -105,14 +146,20 @@ class SimpleUI:
             needs.append({"key": str(c.get("key") or c.get("title") or len(needs)), "title": str(c.get("title") or ""),
                           "text": str(c.get("text") or ""), "level": c.get("level") or "amber", "actions": acts})
         uploads = []
+        pcs = []
+        server_error = False
         for d in ov.get("devices") or []:
-            if not isinstance(d, dict) or d.get("is_server"):
+            if not isinstance(d, dict):
+                continue
+            if d.get("is_server"):
+                server_error = server_error or d.get("state") == "error"
                 continue
             dev = str(d.get("device_id") or "")
             if not DEVICE_RE.match(dev):
                 continue
             p = d.get("progress") or {}
             paused = self._device_paused(dev)
+            pcs.append(sync_line(d, paused))
             left = int(p.get("upload_bytes") or 0)
             if not left and not paused:
                 continue
@@ -122,7 +169,8 @@ class SimpleUI:
                             "pct": p.get("upload_pct"), "rate_bps": p.get("upload_rate_bps") or 0,
                             "eta_s": p.get("upload_eta_s")})
         return {"ok": True, "apps": [{k: a[k] for k in ("id", "title", "text")} for a in APPS], "needs": needs,
-                "uploads": uploads, "server": str(ov.get("name") or "asus"), "version": self.version()}
+                "uploads": uploads, "sync": sync_summary(pcs, server_error),
+                "server": str(ov.get("name") or "asus"), "version": self.version()}
 
     def pause(self, body: dict) -> dict:
         dev = str(body.get("device") or "")

@@ -378,6 +378,7 @@
       renderApps(d.apps || []);
       renderNeeds(d.needs || []);
       renderUploads(d.uploads || []);
+      renderSync(d.sync);
       checkVersion(d.version);
     }).catch(function () { /* the desktop app shows its own offline page */ })
       .then(function () { homeBusy = false; });
@@ -468,6 +469,32 @@
     });
     Object.keys(upRows).forEach(function (k) { if (!keep[k]) { upRows[k].el.remove(); delete upRows[k]; } });
   }
+
+  // the sync icon in the top bar (the owner, 2026-12-14): green = all synced, blue spinning = syncing,
+  // amber = paused, red = a sync problem; hover or tap it for one line per PC
+  var SYNC_ICO = { synced: '✓', syncing: '↻', paused: '⏸', error: '!' };
+  var PC_DOT = { synced: '✓', syncing: '↻', paused: '⏸', error: '!', off: '–' };
+  var syncSig = '';
+  function renderSync(s) {
+    var el = $('syncInd');
+    if (!s || !s.state) { el.hidden = true; return; }
+    var sig = JSON.stringify(s);
+    if (sig === syncSig) return;
+    syncSig = sig;
+    el.hidden = false;
+    el.className = 'sync-ind ' + s.state;
+    el.querySelector('.sync-ico').textContent = SYNC_ICO[s.state] || '?';
+    el.querySelector('.sync-label').textContent = s.text || '';
+    var pop = el.querySelector('.sync-pop');
+    clear(pop);
+    if (s.server_error) pop.appendChild(h('div', { class: 'sync-row error', text: '! the server: sync problem' }));
+    (s.pcs || []).forEach(function (p) {
+      pop.appendChild(h('div', { class: 'sync-row ' + p.state, text: (PC_DOT[p.state] || '') + ' ' + p.name + ': ' + p.text }));
+    });
+    if (!pop.children.length) pop.appendChild(h('div', { class: 'sync-row', text: 'No computers joined yet.' }));
+    el.setAttribute('aria-label', (s.text || '') + '. ' + Array.prototype.map.call(pop.children, function (c) { return c.textContent; }).join('. '));
+  }
+  $('syncInd').addEventListener('click', function () { $('syncInd').classList.toggle('open'); });
 
   function togglePause(r) {
     if (!r.u || r.busy) return;

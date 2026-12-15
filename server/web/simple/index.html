@@ -12,6 +12,10 @@
 <header id="bar">
   <div id="tabs" role="tablist" aria-label="Open tabs"></div>
   <div id="tools">
+    <div id="syncInd" class="sync-ind" role="status" aria-live="polite" tabindex="0" hidden>
+      <span class="sync-ico" aria-hidden="true"></span><span class="sync-label"></span>
+      <div class="sync-pop" role="tooltip"></div>
+    </div>
     <button type="button" id="claudeBtn" class="tool" title="Chat with Claude"><span class="spark" aria-hidden="true">&#10035;</span> Claude</button>
     <button type="button" id="settingsBtn" class="tool" title="Settings"><span aria-hidden="true">&#9881;</span> Settings</button>
   </div>
