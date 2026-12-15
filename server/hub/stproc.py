@@ -427,6 +427,10 @@ class Keeper:
                 if switched:
                     _log.info("Syncthing folders now keep deleted/overwritten files for %d days (trashcan): %s",
                               SERVER_VERSIONS_DAYS, ", ".join(switched))
+                ordered = self.ensure_pull_order()
+                if ordered:
+                    _log.info("Syncthing folders now take the smallest waiting files first (app code before big "
+                              "files): %s", ", ".join(ordered))
                 self._options_checked = True
             except STError as e:
                 _log.warning("could not check Syncthing options/folders: %s", e)
@@ -506,6 +510,28 @@ class Keeper:
             except (STError, OSError) as e:
                 _log.warning("could not switch folder %s to the trashcan versioner: %s", fid, e)
                 self._unpause_after_switch(fid)
+        return done
+
+    def ensure_pull_order(self) -> list:
+        """st.FOLDER_ORDER for EXISTING server folders (2026-12-14): Reverse Trading's small code files are taken
+        before big files in the same folder. Only the "order" field changes; returns the ids changed."""
+        from .st import FOLDER_ORDER
+        st = self.ctx.st
+        done = []
+        try:
+            cfgs = {f.get("id"): f for f in (st.folders() or []) if isinstance(f, dict)}
+        except STError as e:
+            _log.warning("could not read the Syncthing folders for the pull order check: %s", e)
+            return done
+        for fid, order in FOLDER_ORDER.items():
+            cfg = cfgs.get(fid)
+            if not cfg or cfg.get("order") == order:
+                continue
+            try:
+                st.set_folder_order(fid, order)
+                done.append(fid)
+            except STError as e:
+                _log.warning("could not set the pull order of folder %s: %s", fid, e)
         return done
 
     def _unpause_after_switch(self, fid: str) -> None:

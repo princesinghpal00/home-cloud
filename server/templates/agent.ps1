@@ -73,7 +73,7 @@ param(
 )
 
 # The hub (hub.py init) reads the version from this exact line.
-$script:AgentVersion = '2.0.12'
+$script:AgentVersion = '2.0.13'
 
 # ------------------------------------------------------------------------------------------------ constants
 $script:HcSecretPattern = '(?i)apikey|api-key|password|token|secret'
@@ -82,6 +82,7 @@ $script:HcAllowedActions = @('ping', 'diag', 'rescan', 'restart-sync', 'pause-al
 # Refused HERE, whatever the hub sends: when the hub's latest reply did not say remote_access=true, when the file
 # <agent home>\remote-access-off exists on this PC, and for secrets, trading apps and Syncthing's own files.
 $script:HcRemoteActions = @('fs-list', 'fs-read', 'fs-write', 'fs-delete', 'run')
+$script:HcPullOrderFolders = @('apps', 'rt')   # 2.0.13: smallest waiting files first (app code before big files)
 $script:HcRemoteReadMax = 184320       # raw bytes of one fs-read (the base64 of a binary file fits the 256 KB result)
 $script:HcRemoteWriteMax = 1048576     # raw bytes of one fs-write
 $script:HcRemoteListMax = 2000         # entries of one fs-list
@@ -6330,11 +6331,34 @@ function Invoke-HcCloudWork {
     $until = (Get-HcMonoSeconds) + $BudgetS
     foreach ($j in @($cl.jobs.ToArray())) { if (-not $j.result) { [void](Invoke-HcSafely ('free up ' + $j.name) { Step-HcFreeJob -Cfg $Cfg -Job $j }) } }
     [void](Invoke-HcSafely 'remote runs' { Step-HcRunJobs })            # 2.0.12
+    [void](Invoke-HcSafely 'pull order' { Step-HcPullOrder -Cfg $Cfg })  # 2.0.13
     if ($cl.renames.Count -gt 0) { [void](Invoke-HcSafely 'renames' { Step-HcRenames -Cfg $Cfg }) }
     [void](Invoke-HcSafely 'obsidian waits' { Step-HcWaits })
     [void](Invoke-HcSafely 'copies' { Step-HcCopies -Until $until })
     [void](Invoke-HcSafely 'downloads' { Step-HcDownloads -Cfg $Cfg -Until $until })
     [void](Invoke-HcSafely 'upload queue' { Step-HcQueue -Cfg $Cfg -Until $until })
+}
+
+function Step-HcPullOrder {
+    <# 2.0.13 (the owner, 2026-12-14: Reverse Trading updates sync first): this PC's Syncthing takes the smallest
+       waiting files of the Apps folder (and an "rt" folder) first, so app code goes ahead of music, books and
+       pictures. Same as asus. Checked at start and then hourly; only the folder's "order" field is changed. #>
+    param($Cfg)
+    if ($script:HcOnceRun) { return }
+    $now = Get-HcMonoSeconds
+    if ($null -ne $script:Hc.order_next -and $now -lt [double]$script:Hc.order_next) { return }
+    $script:Hc.order_next = $now + 300
+    $cf = Invoke-HcSt -Cfg $Cfg -Path '/rest/config/folders' -TimeoutMs 5000
+    if (-not $cf.ok -or $null -eq $cf.data) { return }
+    foreach ($fo in @($cf.data)) {
+        if (-not ($fo -is [System.Collections.IDictionary])) { continue }
+        $id = [string]$fo['id']
+        if ($script:HcPullOrderFolders -notcontains $id -or [string]$fo['order'] -eq 'smallestFirst') { continue }
+        $p = Invoke-HcSt -Cfg $Cfg -Path ('/rest/config/folders/' + (Get-HcEsc $id)) -Method PATCH -BodyObject @{ order = 'smallestFirst' } -TimeoutMs 15000
+        if ($p.ok) { Write-HcLog ("Folder '{0}' now takes the smallest waiting files first (app code before big files)" -f $id) }
+        else { Write-HcLog ("Could not set the pull order of folder '{0}' (HTTP {1}); tried again later" -f $id, $p.status) 'WARN'; return }
+    }
+    $script:Hc.order_next = $now + 3600
 }
 
 function Test-HcCloudBusy {
@@ -7599,6 +7623,7 @@ function Invoke-HcMain {
     }
     if ($OnceMode) {
         try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { }
+        $script:HcOnceRun = $true                    # a check run changes no Syncthing setting (pull order: 2.0.13)
         Invoke-HcOnce -NoSyncthingStart:$NoStartMode | Out-Null
         return $script:HcExitCode
     }

@@ -35,6 +35,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -570,9 +571,15 @@ def options_snapshot(code_root: Path, python: str = PYTHON) -> dict:
             "sort_keys=True, default=str))")
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("PYTHON")}
     env.update(HUB_STAGING="1", PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8")
-    r = subprocess.run([python, "-I", "-c", prog, str(code_root)], capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", timeout=90, env=env, stdin=subprocess.DEVNULL,
-                       cwd=str(code_root), creationflags=NO_WINDOW)
+    # 2026-12-14: a fresh, empty bytecode cache for every read. A stale hub\__pycache__\st.*.pyc with the same size and
+    # second as an edited st.py (e.g. "maxConflicts": 10 -> 20) was used instead of the new source, so an option
+    # change could go unseen.
+    # (-I ignores PYTHON* variables, so the cache place and "write nothing" go on the command line)
+    with tempfile.TemporaryDirectory(prefix="hc-opts-") as pyc:
+        r = subprocess.run([python, "-I", "-B", "-X", "pycache_prefix=" + pyc, "-c", prog, str(code_root)],
+                           capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=90, env=env, stdin=subprocess.DEVNULL,
+                           cwd=str(code_root), creationflags=NO_WINDOW)
     if r.returncode != 0:
         raise SelfUpdateError(f"could not read the Syncthing options of {code_root}: {(r.stderr or '')[-300:]}")
     return json.loads(r.stdout.strip().splitlines()[-1])

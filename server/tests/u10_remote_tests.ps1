@@ -174,3 +174,17 @@ Invoke-U10Check 'review: stays in the tray once due while the connection is down
     Assert-U10 (@(Get-HcRoReview $snap).Count -eq 0) 'clean folder: nothing'
     Assert-U10 (-not $script:Hc.ro_seen.ContainsKey('files')) 'forgotten once clean'
 }
+
+Invoke-U10Check 'pull order: Apps (and rt) take the smallest files first; Files untouched; hourly' {
+    $script:U10Patches = New-Object System.Collections.Generic.List[string]
+    $script:U10Folders = @(@{ id = 'apps'; order = 'random' }, @{ id = 'files'; order = 'random' }, @{ id = 'rt'; order = 'smallestFirst' })
+    function Invoke-HcSt { param($Cfg, [string]$Path, [string]$Method = 'GET', $BodyObject, [int]$TimeoutMs = 0)
+        if ($Method -eq 'PATCH') { $script:U10Patches.Add($Path + '=' + $BodyObject['order']); return @{ ok = $true; status = 200; data = @{} } }
+        return @{ ok = $true; status = 200; data = $script:U10Folders } }
+    $script:Hc.order_next = $null
+    Step-HcPullOrder -Cfg $null
+    Assert-U10 (($script:U10Patches -join ',') -eq '/rest/config/folders/apps=smallestFirst') ($script:U10Patches -join ',')
+    Step-HcPullOrder -Cfg $null                                  # not again within the hour
+    Assert-U10 ($script:U10Patches.Count -eq 1) 'hourly'
+    Remove-Item Function:\Invoke-HcSt
+}

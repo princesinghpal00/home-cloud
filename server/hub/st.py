@@ -76,6 +76,12 @@ def options_31(listen: str, max_kbps: int = 4000, pc: bool = False) -> dict:
 FOLDER_32 = {"fsWatcherEnabled": True, "fsWatcherDelayS": 2, "rescanIntervalS": 3600, "maxConflicts": 10,
              "minDiskFree": {"value": 5, "unit": "%"}, "caseSensitiveFS": False, "junctionsAsDirs": False}
 
+# Pull order per folder (the owner, 2026-12-14: "updates to Reverse Trading are synced first"). Syncthing cannot rank
+# one path above another inside a folder, but it can take the smallest waiting files first: app code (Reverse
+# Trading's .py/.js files, a few KB each) then goes ahead of the music, books and pictures in the same Apps folder,
+# so a code change reaches asus (and its tested deploy) even while a big file is still on its way.
+FOLDER_ORDER = {"apps": "smallestFirst", "rt": "smallestFirst"}
+
 
 def versioning_simple(keep: int, days: int) -> dict:
     return {"type": "simple", "params": {"keep": str(int(keep)), "cleanoutDays": str(int(days))},
@@ -368,6 +374,8 @@ class ST:
         f = self.get("/rest/config/defaults/folder") or {}
         f.update({"id": fid, "label": label, "path": str(p), "type": ftype, "paused": False})
         f.update(FOLDER_32)
+        if fid in FOLDER_ORDER:
+            f["order"] = FOLDER_ORDER[fid]
         me = self.my_id()
         devs = [{"deviceID": me, "introducedBy": "", "encryptionPassword": ""}]
         for d in devices:
@@ -401,6 +409,11 @@ class ST:
         if ftype not in ("sendreceive", "sendonly", "receiveonly", "receiveencrypted"):
             raise ValueError(f"bad folder type {ftype!r}")
         return self.patch(f"/rest/config/folders/{urllib.parse.quote(fid, safe='')}", {"type": ftype})
+
+    def set_folder_order(self, fid: str, order: str):
+        if order not in ("random", "alphabetic", "smallestFirst", "largestFirst", "oldestFirst", "newestFirst"):
+            raise ValueError(f"bad pull order {order!r}")
+        return self.patch(f"/rest/config/folders/{urllib.parse.quote(fid, safe='')}", {"order": order})
 
     def pause_folder(self, fid: str, paused: bool = True):
         return self.patch(f"/rest/config/folders/{urllib.parse.quote(fid, safe='')}", {"paused": bool(paused)})

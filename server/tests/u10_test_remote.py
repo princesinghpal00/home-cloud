@@ -20,7 +20,7 @@ class TestRemote(unittest.TestCase):
                                 extra_env={"HOMECLOUD_TEST_RECYCLE": recycle})
         results = [json.loads(ln) for ln in (x.strip() for x in out.splitlines()) if ln.startswith("{")]
         self.assertEqual(rc, 0, "rc=%s stderr=%s" % (rc, err[-3000:]))
-        self.assertGreaterEqual(len(results), 13, out[-3000:])
+        self.assertGreaterEqual(len(results), 14, out[-3000:])
         for r in results:
             with self.subTest(r["name"]):
                 self.assertTrue(r["ok"], r["detail"])

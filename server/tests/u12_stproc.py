@@ -141,6 +141,22 @@ class Switch(unittest.TestCase):
         self.assertEqual(self.ctx.state.read_json(SP.VERSIONING_JOURNAL, default={}).get("paused_by_hub"), [])
         self.assertEqual(self.k.ensure_server_versioning(), [])     # idempotent
 
+    def test_pull_order_code_first(self):
+        # 2026-12-14: Apps takes the smallest waiting files first (Reverse Trading's code before big files)
+        self.k.ensure_base_folders()
+        self.assertEqual(self.st.cfg_folders["apps"]["order"], "smallestFirst")      # new folders get it at once
+        self.assertEqual(self.st.cfg_folders["files"]["order"], "random")            # Files is left alone
+        self.assertEqual(self.k.ensure_pull_order(), [])
+        self.st.cfg_folders["apps"]["order"] = "random"                              # an existing (older) folder
+        self.assertEqual(self.k.ensure_pull_order(), ["apps"])
+        self.assertEqual(self.st.cfg_folders["apps"]["order"], "smallestFirst")
+        self.assertIn(("set_folder_order", "apps", "smallestFirst"), self.st.calls)
+        self.assertEqual(self.k.ensure_pull_order(), [])                             # idempotent
+        self.assertEqual(self.st.cfg_folders["apps"]["versioning"]["type"], "trashcan")   # nothing else touched
+        with self.assertRaises(ValueError):
+            from hub.st import ST
+            ST.set_folder_order(None, "apps", "fastest")
+
     def test_skip_folder_paused_by_someone_else(self):
         self.v1_folders()
         self.st.cfg_folders["files"]["paused"] = True                # e.g. the mass-delete guard

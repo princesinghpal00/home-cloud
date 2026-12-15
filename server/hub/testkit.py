@@ -16,7 +16,7 @@ import urllib.parse
 from pathlib import Path
 
 from . import MODULE_ORDER
-from .st import STDown, STError, options_31, FOLDER_32
+from .st import STDown, STError, options_31, FOLDER_32, FOLDER_ORDER
 
 ALL_MODULES = MODULE_ORDER
 PYTHON = r"C:\Users\princ\AppData\Local\Programs\Python\Python312\python.exe"
@@ -242,6 +242,7 @@ class FakeST:
              "devices": [{"deviceID": self._my_id}] + [{"deviceID": d} for d in devices if d != self._my_id],
              "versioning": dict(versioning or {"type": ""})}
         f.update(FOLDER_32)
+        f["order"] = FOLDER_ORDER.get(fid, "random")
         f.update(extra)
         self.cfg_folders[fid] = f
         self.db.setdefault(fid, {"state": "idle", "needFiles": 0, "needBytes": 0, "needDeletes": 0,
@@ -268,6 +269,10 @@ class FakeST:
     def pause_folder(self, fid, paused=True):
         self._rec("pause_folder", fid, paused)
         self.cfg_folders[fid]["paused"] = bool(paused)
+
+    def set_folder_order(self, fid, order):
+        self._rec("set_folder_order", fid, order)
+        self.cfg_folders[fid]["order"] = order
 
     # db
     def db_status(self, fid):
