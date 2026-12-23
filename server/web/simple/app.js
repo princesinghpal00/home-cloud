@@ -3,7 +3,8 @@
    the issues that need the owner (numbered) and a pause button for a PC that is uploading. Claude and Settings open as
    tabs from the buttons on the right. Apps open in their own tabs (the desktop app draws each app over the content
    area and keeps it alive); tabs can be dragged to a new place and closed.
-   Never a visible page reload: data is updated in place; new page code is taken only while the window is hidden. */
+   Data is updated in place. New page code is taken by itself, like Reverse Trading's page (the owner, 2026-12-22): at
+   once while the window is hidden, else as soon as the owner is not using this page (takeNewCode). */
 (function () {
   'use strict';
 
@@ -532,17 +533,46 @@
       .then(function () { r.btn.disabled = false; });
   }
 
-  // new page code: the look (CSS) is swapped at once without a flash; new code waits until the window is hidden
+  // New page code: the look (CSS) is swapped at once without a flash. New code is taken when the same version was seen
+  // twice in a row (files are often saved a few seconds apart) and the owner is not busy here: never while they type,
+  // have unsent text, drag a tab, or Claude is answering, and never while an app's tab is open over this page (a
+  // trading app must not blink): then it happens when they are back on Home.
+  var QUIET_MS = 5000, BOX_MS = 60000, SCROLL_KEY = 'hc.scroll';
+  var lastUse = 0;
+  ['pointerdown', 'keydown', 'wheel', 'touchmove'].forEach(function (ev) {
+    window.addEventListener(ev, function () { lastUse = Date.now(); }, { capture: true, passive: true });
+  });
+  function ownerBusy() {
+    if (drag || C.running || S.active === 'app' || (tab(S.active) || {}).kind === 'app') return true;
+    if (['chatInput', 'liveToken', 'practiceToken'].some(function (id) { return $(id).value.trim(); })) return true;
+    if (!C.session && C.app !== undefined) return true;         // a new chat whose app was just picked
+    if ($('syncInd').classList.contains('open')) return true;
+    var a = document.activeElement, still = Date.now() - lastUse;
+    var box = S.active === 'settings' || (a && a.matches && a.matches('input, select, textarea') && a.id !== 'chatInput');
+    return still < (box ? BOX_MS : QUIET_MS);
+  }
+  function takeNewCode() {
+    if (!S.codeWaiting || (!S.hidden && ownerBusy())) return;
+    try { sessionStorage.setItem(SCROLL_KEY, JSON.stringify([S.active, $('view-' + S.active).scrollTop])); } catch (e) { /* ignore */ }
+    S.codeWaiting = false;
+    location.reload();
+  }
+  function backToScroll() {
+    var k = null;
+    try { k = JSON.parse(sessionStorage.getItem(SCROLL_KEY)); sessionStorage.removeItem(SCROLL_KEY); } catch (e) { k = null; }
+    if (k && k[1] && k[0] !== 'claude' && $('view-' + k[0])) setTimeout(function () { $('view-' + k[0]).scrollTop = k[1]; }, 600);
+  }
+  backToScroll();
   function checkVersion(v) {
     if (!v) return;
     if (S.version === null) { S.version = v; return; }
-    if (v === S.version) return;
+    if (v === S.version) { takeNewCode(); return; }
     S.version = v;
     var old = $('css');
     var link = h('link', { rel: 'stylesheet', href: '/web/simple/app.css?v=' + v });
     link.onload = function () { old.remove(); link.id = 'css'; };
     old.after(link);
-    S.codeWaiting = true;                     // a plain browser keeps the page as it is until the owner reloads it
+    S.codeWaiting = true;
     if (S.hidden && HOST) location.reload();
   }
 
