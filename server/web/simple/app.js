@@ -76,7 +76,12 @@
   }
 
   // ------------------------------------------------------------------ state
-  var KNOWN = { 'reverse-trading': { title: 'Reverse Trading', ico: 'RT', cls: 'rt' } };
+  var KNOWN = {
+    'reverse-trading': { title: 'Reverse Trading', ico: 'RT', cls: 'rt' },
+    'chart-tabs': { title: 'Strategy Charts', ico: 'SC', cls: '', text: 'Your strategy tabs and their price charts (Chart Tabs).' },
+    'file-explorer': { title: 'File Explorer', ico: 'FE', cls: '', text: 'Browse and organise the files in your cloud.' }
+  };
+  var PORTS = {};          // app id -> port, for the web apps the server runs (serverApps)
   var PAGE_TABS = {
     home: { kind: 'home', title: 'Home', pinned: true },
     claude: { kind: 'claude', title: 'Claude' },
@@ -278,6 +283,7 @@
       if (host === '127.0.0.1' || host === 'localhost') return 'http://127.0.0.1:8770/';
       return 'http://' + host + '/';
     }
+    if (PORTS[id]) return 'http://' + host + ':' + PORTS[id] + '/';
     return null;
   }
 
@@ -370,12 +376,30 @@
   }
 
   // ------------------------------------------------------------------ Home: apps, needs, uploads
+  // Every web app the server runs is listed under Reverse Trading by itself (the owner, 2026-12-22: "i dont see the
+  // strategy app listed to launch"), so an app added later needs no change here. When the list cannot be read, the
+  // last one stays.
+  var lastServerApps = [];
+  function serverApps() {
+    return api('GET', '/api/apps').then(function (d) {
+      lastServerApps = (d.apps || []).filter(function (a) {
+        return a && a.id && a.kind === 'new' && a.port >= 8800 && a.port <= 8899 && a.release && a.state !== 'retired';
+      }).map(function (a) {
+        PORTS[a.id] = a.port;
+        var k = KNOWN[a.id] || {};
+        return { id: a.id, title: k.title || a.name || a.id, text: k.text || '' };
+      });
+      return lastServerApps;
+    }, function () { return lastServerApps; });
+  }
+
   var homeBusy = false;
   function refreshHome() {
     if (homeBusy) return;
     homeBusy = true;
-    api('GET', '/api/simple/home').then(function (d) {
-      renderApps(d.apps || []);
+    Promise.all([api('GET', '/api/simple/home'), serverApps()]).then(function (r) {
+      var d = r[0], first = d.apps || [];
+      renderApps(first.concat(r[1].filter(function (a) { return !first.some(function (f) { return f.id === a.id; }); })));
       renderNeeds(d.needs || []);
       renderUploads(d.uploads || []);
       renderSync(d.sync);
